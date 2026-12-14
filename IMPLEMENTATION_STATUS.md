@@ -3,7 +3,7 @@
 Concise progress log so work can resume after interruptions. Newest entries first.
 
 ## Current state
-- Phase: foundation and parallel implementation.
+- Phase: independent review and fixes (implementation complete).
 - Branch: `feature/revenue-platform` (main holds the initial scaffold).
 - Snowflake/GCP execution: none performed. No cloud credentials used. All cloud work is
   prepared but unverified until run against a personal account with approval.
@@ -12,15 +12,15 @@ Concise progress log so work can resume after interruptions. Newest entries firs
 | Area | Directory | Status |
 |------|-----------|--------|
 | Specification | `docs/specification.md` | done (binding contract) |
-| Generator, contracts, golden scenarios | `src/srp/generator`, `contracts/`, `tests/golden` | in progress |
-| Local loader + CDC simulation | `src/srp/local` | in progress |
-| dbt project | `dbt/` | in progress |
-| Snowflake SQL (ingestion, CDC, ops, recovery, security, perf) | `snowflake/` | in progress |
-| Terraform (Snowflake + GCS) | `terraform/` | in progress |
-| CI/CD | `.github/` | pending |
-| Streamlit demo | `app/` | pending |
-| Documentation | `docs/`, `README.md` | pending |
-| Independent review | n/a | pending |
+| Generator, contracts, golden scenarios | `src/srp/generator`, `contracts/`, `tests/golden` | done |
+| Local loader + CDC simulation | `src/srp/local`, `src/srp/quality` | done |
+| dbt project | `dbt/` | done (DuckDB verified; Snowflake unverified) |
+| Snowflake SQL (ingestion, CDC, ops, recovery, security, perf) | `snowflake/` | done (offline lint/parse only) |
+| Terraform (Snowflake + GCS) | `terraform/` | done (validate + 22 mock tests) |
+| CI/CD | `.github/` | done (ci.yml green on GitHub except pending SQL job rerun) |
+| Streamlit demo | `app/` | done (AppTest smoke test) |
+| Documentation | `docs/`, `README.md` | done |
+| Independent review | n/a | in progress |
 
 ## Decisions log (details in docs/adr)
 - One database per environment; schemas per layer; managed access everywhere.
@@ -32,6 +32,6 @@ Concise progress log so work can resume after interruptions. Newest entries firs
 - Local path: DuckDB + dbt-duckdb + Python simulation of COPY/stream semantics.
 
 ## Next steps
-1. Integrate generator output with local loader and dbt; run end-to-end.
-2. CI workflows, docs, Streamlit.
-3. Independent review, fixes, push.
+1. Apply critical/high review findings, rerun tests.
+2. Push branch; main merge left to the owner.
+3. Cloud execution only after approval: docs/cloud-execution-plan.md.
