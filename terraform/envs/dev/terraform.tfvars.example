@@ -1,0 +1,23 @@
+# Copy to terraform.tfvars (git-ignored) and replace the placeholders.
+# No secrets belong here: the Terraform private key is read from SNOWFLAKE_PRIVATE_KEY.
+
+gcp_project_id              = "example-project-id"
+gcp_region                  = "europe-west4"
+snowflake_organization_name = "EXAMPLEORG"
+snowflake_account_name      = "EXAMPLEACCOUNT"
+
+# Administrator who authenticates interactively for the resource monitor only.
+snowflake_account_admin_user = "EXAMPLE_ADMIN"
+
+# Public key body (no BEGIN/END lines) of SRP_DEV_TRANSFORM_SVC; public keys are not secret.
+transform_svc_rsa_public_key = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAreplace-with-public-key-body"
+
+monthly_credit_quota           = 20
+engineer_can_operate_ingestion = true
+landing_bucket_force_destroy   = true
+
+# Optional: GitHub Actions workload identity federation.
+# ci_oidc_subject = "repo:example-org/snowflake-revenue-platform:environment:dev"
+
+# Second apply, after the snowflake/ SQL has run:
+# notification_service_account = "<GCP_PUBSUB_SERVICE_ACCOUNT from DESC NOTIFICATION INTEGRATION>"

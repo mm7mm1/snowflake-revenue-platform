@@ -1,0 +1,4 @@
+# terraform init -backend-config=backend.hcl
+# The state bucket is created once, by hand, before the first init (see docs/terraform.md).
+bucket = "example-project-id-srp-tfstate"
+prefix = "snowflake-revenue-platform/dev"
