@@ -250,6 +250,7 @@ deployed). Object names are upper case in Snowflake and lower case in DuckDB.
 | `INTERMEDIATE` | dbt intermediate models | dbt | yes |
 | `CORE` | dimensions and facts | dbt | yes |
 | `MARTS` | analytics marts | dbt | yes |
+| `MONITORING` | dbt data quality models (`dq_*`) | dbt | yes |
 | `SECURITY` | masking / row access policies, mapping tables | security admin | yes |
 
 ### 3.1 RAW tables
@@ -291,11 +292,13 @@ full envelope), `PAYLOAD_HASH` (SHA2 of `RAW_LINE`),
 `_CDC_PROCESSED_AT`.
 
 `CLEAN.PRODUCT_USAGE_EVENTS`: `EVENT_ID`, `EVENT_NAME`, `OCCURRED_AT`, `RECEIVED_AT`,
-`CUSTOMER_ID`, `USER_ID`, `PAYLOAD`, `_SOURCE_FILE`, `_INGESTED_AT`, `_CDC_BATCH_ID`,
+`CUSTOMER_ID`, `USER_ID`, `PAYLOAD`, `PAYLOAD_HASH` (needed for rule 5), `_SOURCE_FILE`,
+`_INGESTED_AT`, `_CDC_BATCH_ID`,
 `_CDC_PROCESSED_AT`.
 
 CDC rules (identical in Snowflake and the local simulation):
-1. Read new RAW rows (Snowflake: append-only stream; local: offset table).
+1. Read new RAW rows (Snowflake: append-only stream; local: offset table over a
+   simulation-only `_RAW_SEQ` column on the two event RAW tables).
 2. Parse with `TRY_PARSE_JSON(RAW_LINE)`; NULL results -> `QUARANTINE.<SOURCE>_REJECTED`
    with `ERROR_CODE = 'INVALID_JSON'`.
 3. Contract validation (required envelope fields present, known `event_type`, ISO
@@ -306,6 +309,8 @@ CDC rules (identical in Snowflake and the local simulation):
    `(_INGESTED_AT, _SOURCE_FILE, _SOURCE_FILE_ROW_NUMBER)`.
 5. `MERGE` into CLEAN on `EVENT_ID`: insert when not matched; never update. If matched and
    the payload hash differs, write `ERROR_CODE = 'PAYLOAD_CONFLICT'` to quarantine.
+   A later copy within the same batch whose hash differs from the kept first copy is
+   quarantined the same way, so the result does not depend on how rows are batched.
 6. Steps 1-5 plus an `OPS.CDC_RUNS` audit row commit in one transaction. A failure rolls back
    everything, including the stream offset, so a retry reprocesses the same rows.
 
@@ -322,7 +327,8 @@ CDC rules (identical in Snowflake and the local simulation):
   `FILE_CONTENT_KEY`, `STATUS` (`LOADED`|`SKIPPED_ALREADY_LOADED`|`LOAD_FAILED`),
   `ROWS_PARSED`, `ROWS_LOADED`, `FIRST_ERROR`, `LOGGED_AT`.
 - `OPS.CDC_RUNS`: `CDC_BATCH_ID`, `SOURCE`, `STARTED_AT`, `FINISHED_AT`, `ROWS_READ`,
-  `ROWS_INSERTED`, `ROWS_DUPLICATE`, `ROWS_QUARANTINED`, `STATUS`.
+  `ROWS_INSERTED`, `ROWS_DUPLICATE`, `ROWS_QUARANTINED`, `STATUS`, `ERROR_MESSAGE` (nullable,
+  set for `FAILED` runs).
 - `OPS.DBT_RUN_RESULTS`: written by a dbt `on-run-end` hook.
 
 Error classes for pipeline failures: `SOURCE_MISSING`, `LOAD_FAILED`, `CDC_FAILED`,
@@ -343,7 +349,9 @@ serverless) so that resource monitors cap their spend; Snowpipe is serverless an
 by budget monitoring instead (resource monitors do not apply to serverless features).
 
 Resource monitor `SRP_<ENV>_RM` on all three warehouses: monthly quota (dev 20, test 10
-credits), notify at 75% and 90%, suspend at 100%, suspend immediately at 110%.
+credits), notify at 75% and 90%, suspend at 100%, suspend immediately at 110%. Snowflake lets
+only `ACCOUNTADMIN` create resource monitors and assign warehouses to them, so Terraform applies
+these through a separate, interactively authenticated administrator provider alias.
 
 ### 3.5 Roles
 
@@ -351,32 +359,35 @@ Account-level functional roles (per environment):
 
 | Role | Purpose | Granted to |
 |------|---------|------------|
-| `SRP_<ENV>_OWNER` | owns the database, schemas and all objects | `SYSADMIN` |
-| `SRP_<ENV>_INGEST` | runs COPY, Snowpipe, streams, CDC tasks | ingestion task owner, `SRP_<ENV>_OWNER` |
+| `SRP_<ENV>_OWNER` | owns the database, schemas, warehouses and the objects deployed by `snowflake/migrations`; inherits the workload roles below (dbt models are owned by `TRANSFORMER`) | `SYSADMIN`, `SRP_PROVISIONER` |
+| `SRP_<ENV>_INGEST` | runs COPY, Snowpipe, streams, CDC; owns the ingestion tasks | `SRP_<ENV>_OWNER` (dev: also `SRP_<ENV>_ENGINEER`) |
 | `SRP_<ENV>_TRANSFORMER` | dbt service role | `SRP_<ENV>_TRANSFORM_SVC` user, `SRP_<ENV>_OWNER` |
 | `SRP_<ENV>_ENGINEER` | human developer: read all layers, operate pipelines in dev | engineers |
 | `SRP_<ENV>_ANALYST` | read-only marts | analysts, `SRP_<ENV>_ENGINEER` |
 | `SRP_<ENV>_PII_READER` | sees unmasked PII (Enterprise edition only) | explicitly assigned users |
 
 Platform-level roles: `SRP_PROVISIONER` (Terraform; created once by bootstrap SQL run by an
-administrator) and `SRP_SECURITY_ADMIN` (policies, optional).
+administrator; granted to `SECURITYADMIN` because it holds `MANAGE GRANTS`) and
+`SRP_SECURITY_ADMIN` (policies, optional).
 
 Access roles are **database roles** inside each environment database:
 
 | Database role | Privileges |
 |---------------|-----------|
-| `RAW_RW` | RAW, CLEAN, QUARANTINE, OPS: usage, select, insert, update, delete, truncate; stage/file format usage; create table/stream/task/pipe/procedure in those schemas |
-| `RAW_R` | RAW, CLEAN, QUARANTINE, OPS: usage, select |
-| `ANALYTICS_RW` | STAGING, INTERMEDIATE, CORE, MARTS: usage, create table/view/dynamic table, select, DML; insert on `OPS.DBT_RUN_RESULTS` |
-| `ANALYTICS_R` | STAGING, INTERMEDIATE, CORE, MARTS: usage, select |
+| `RAW_RW` | RAW, CLEAN, QUARANTINE, OPS: usage, select, insert, update, delete, truncate; stage/file format usage; procedure usage; monitor/operate tasks and pipes; create table/stream/task/pipe/procedure in those schemas |
+| `RAW_R` | RAW, CLEAN, QUARANTINE, OPS: usage, select; monitor tasks and pipes |
+| `ANALYTICS_RW` | STAGING, INTERMEDIATE, CORE, MARTS, MONITORING: usage, create table/view/dynamic table, select, DML; insert on `OPS.DBT_RUN_RESULTS` |
+| `ANALYTICS_R` | STAGING, INTERMEDIATE, CORE, MARTS, MONITORING: usage, select |
 | `MARTS_R` | CORE, MARTS: usage, select |
 
 Mapping: `INGEST` <- `RAW_RW`; `TRANSFORMER` <- `RAW_R` + `ANALYTICS_RW`; `ENGINEER` <-
-`RAW_R` + `ANALYTICS_R`; `ANALYST` <- `MARTS_R`. Future grants are defined for every schema.
-Routine workloads never use `ACCOUNTADMIN`.
+`RAW_R` + `ANALYTICS_R`; `ANALYST` <- `MARTS_R`. Future grants are defined for every schema
+that a functional role reads (all except `SECURITY`). Routine workloads never use
+`ACCOUNTADMIN`. Full matrix: [security-rbac.md](security-rbac.md).
 
 Service user: `SRP_<ENV>_TRANSFORM_SVC` (`TYPE = SERVICE`, key-pair authentication, default
-role `SRP_<ENV>_TRANSFORMER`, default warehouse `SRP_<ENV>_TRANSFORM_WH`).
+role `SRP_<ENV>_TRANSFORMER`, default warehouse `SRP_<ENV>_TRANSFORM_WH`). Optional CI user
+`SRP_<ENV>_CI_SVC` (`TYPE = SERVICE`, GitHub Actions OIDC workload identity federation).
 
 ### 3.6 External storage
 - GCS bucket `<project>-srp-<env>-landing` (uniform bucket-level access, versioning on,
@@ -384,7 +395,9 @@ role `SRP_<ENV>_TRANSFORMER`, default warehouse `SRP_<ENV>_TRANSFORM_WH`).
 - Storage integration `SRP_<ENV>_GCS_INT` limited to `gcs://<bucket>/landing/`.
 - External stage `RAW.LANDING_STAGE` -> `gcs://<bucket>/landing/`.
 - Notification integration `SRP_<ENV>_GCS_NOTIFY_INT` (Pub/Sub) used only by the usage
-  Snowpipe.
+  Snowpipe. Terraform creates the topic `srp-<env>-usage-landing` (bucket notification,
+  `OBJECT_FINALIZE`, prefix `landing/product/usage/`) and the pull subscription
+  `srp-<env>-usage-snowpipe`; the integration itself is created in SQL.
 - Local development replaces GCS with `data/landing/`.
 
 ### 3.7 Ingestion mechanisms
@@ -403,11 +416,14 @@ quarantined by CDC instead.
 
 dbt project in `dbt/` (project name `srp`, profile `srp`). Targets: `local` (DuckDB file
 `data/local/warehouse.duckdb`), `dev` and `test` (Snowflake, key-pair auth from environment
-variables). The same models run on both adapters; adapter differences live only in macros
+variables), `ci` (Snowflake test database, GitHub Actions OIDC workload identity). The same
+models run on both adapters; adapter differences live only in macros
 under `dbt/macros/cross_db/` using `adapter.dispatch`.
 
 Sources: `clean.billing_events`, `clean.product_usage_events`, `raw.crm_accounts`,
-`raw.fx_rates`. Seeds: `fx_planning_rates` (USD 1.000000, EUR 1.080000, GBP 1.270000).
+`raw.fx_rates`. Seeds (schema `STAGING`): `fx_planning_rates` (USD 1.000000, EUR 1.080000,
+GBP 1.270000); `schema_expected_keys` (schema `MONITORING`, schema_version 1 key baseline for
+drift detection).
 
 Models (`stg_` = view, `int_` = view or table, `dim_`/`fct_` = table or incremental,
 `mart_` = table):
@@ -427,6 +443,9 @@ Models (`stg_` = view, `int_` = view or table, `dim_`/`fct_` = table or incremen
 | `stg_fx__rates` | currency x rate_date (latest published) |
 | `stg_product__usage_events` | usage event |
 | `int_fx_daily_rates` | currency x calendar day (forward filled, USD = 1) |
+| `int_subscription_versions` | subscription version (effective events; feeds `dim_subscription`) |
+| `int_subscription_version_items` | subscription version x item (with planning rate) |
+| `int_subscription_month_end_states` | subscription x month (state and MRR at month end) |
 | `dim_date` | day |
 | `dim_customer` | customer version (SCD2 from CRM history + billing attributes) |
 | `dim_plan` | price |
@@ -446,6 +465,8 @@ Models (`stg_` = view, `int_` = view or table, `dim_`/`fct_` = table or incremen
 | `mart_revenue_summary_monthly` | month |
 | `mart_payment_health_monthly` | month |
 | `mart_account_health` | customer (current) |
+| `mart_dunning_queue` | invoice currently in dunning (Snowflake dynamic table, `TARGET_LAG = '1 hour'`; table on DuckDB; no contract) |
+| `dq_*` (schema `MONITORING`) | volume anomaly, duplicate rates, schema drift, quarantine summary, cash reconciliation |
 
 `dim_customer` is built from retained CRM history rather than dbt snapshots so that history
 is reproducible from RAW. Facts carry both natural keys and point-in-time surrogate keys.
@@ -455,10 +476,14 @@ is reproducible from RAW. Facts carry both natural keys and point-in-time surrog
 Each run recomputes **all subscriptions** for every day `>= reprocess_from` where
 `reprocess_from = min(` earliest `occurred_at` date of subscription events with
 `_cdc_processed_at` greater than the max `_cdc_processed_at` already reflected in the
-table`, today - lookback_days)`; `lookback_days` defaults to 3. This makes late-arriving
+table`, the day after the last stored date_day, as_of_date - lookback_days)`; `lookback_days`
+defaults to 3. This makes late-arriving
 events and corrections of any age produce the same result as a full refresh. The model stores
 `source_watermark` (max `_cdc_processed_at` seen). This is safe because CLEAN is written by a
-single serialized task, so committed `_cdc_processed_at` values are monotonic.
+single serialized task, so committed `_cdc_processed_at` values are monotonic. CRM versions
+change customer attributes on past days, so they are a second change source with their own
+watermark column (`crm_watermark`, max `_ingested_at`); watermarks of different writers are
+never compared with each other. `fct_daily_account_usage` uses the same mechanism.
 
 `as_of_date` (dbt var, default: max `occurred_at` date in CLEAN) bounds the snapshot so runs
 are deterministic.
@@ -549,13 +574,16 @@ were active at the previous month end ended with `cancellation_reason = 'payment
 - Voluntary cancellation: 80% at period end (`cancel_at_period_end = true`, then
   `subscription.canceled` at period end), 20% immediate with a prorated
   `subscription_canceled` refund for annual plans.
-- Failed payments: ~8% of first attempts fail; retries at +3, +5 and +7 days; status
+- Failed payments: ~8% of first attempts fail; retries 3, 5 and 7 days after the first
+  attempt; status
   `past_due` during dunning; success -> `active`; all 4 attempts fail -> invoice
   `uncollectible` and subscription `canceled` with `payment_failed`.
 - Partial refunds: ~2% of succeeded payments get a 10-50% `service_issue` refund.
 - Reactivation: ~25% of churned customers start a new subscription 1-6 months later.
 - Discounts: ~20% of new subscriptions get `WELCOME20` (20%, repeating 3 months) or
-  `PARTNER10` (10%, forever).
+  `PARTNER10` (10%, forever). `WELCOME20` is offered on monthly subscriptions only, so a
+  single annual invoice never carries a 3-month discount; the discount starts with the first
+  paid period.
 - Segment changes in CRM for ~10% of accounts during the window.
 - Deterministic: the same seed and config produce byte-identical files.
 
@@ -586,7 +614,9 @@ executed against a real account.
 Written by the generator from its internal simulation state (independent of event
 processing):
 - `customer_month_end_mrr.csv`: `customer_id,month,mrr_usd` (all customer-months from first
-  activity to window end, including zeros after churn).
+  activity to window end, including zeros after churn). In all truth files `month` is the
+  first day of the month (`YYYY-MM-01`); MRR has 6 decimals, cash amounts are exact (8
+  decimals); the last month is evaluated at the window end if the window ends mid-month.
 - `monthly_cash.csv`: `month,invoiced_usd,collected_usd,refunds_usd` at spot rates.
 - `payment_attempts_monthly.csv`: `month,attempts,failed_attempts`.
 - `anomalies.csv`: every injected anomaly with `anomaly_type,file,event_id,expected_handling`.
