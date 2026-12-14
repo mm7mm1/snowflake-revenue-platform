@@ -440,3 +440,16 @@ def test_invalid_business_data_is_quarantined(full_ingest: Path, tiny: Dataset) 
 )
 def test_failed_deployment_is_rolled_back() -> None:
     """Scenario 10: not locally meaningful."""
+
+
+def test_streamlit_app_renders_without_errors(full_build: Path, monkeypatch) -> None:
+    """The demo app renders every tab from a freshly built local warehouse."""
+    testing = pytest.importorskip("streamlit.testing.v1")
+
+    monkeypatch.setenv("SRP_DUCKDB_PATH", str(full_build))
+    app_file = Path(__file__).resolve().parents[2] / "app" / "streamlit_app.py"
+    app = testing.AppTest.from_file(str(app_file), default_timeout=120).run()
+    assert not app.exception
+    assert not app.error
+    assert "Closing MRR" in [m.label for m in app.metric]
+    assert len(app.tabs) == 4

@@ -50,7 +50,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-      - run: uv sync --locked --extra local
+      - run: uv sync --locked --extra local --extra app
       - name: Generate, load, CDC, dbt build, verify against ground truth
         run: uv run srp run-local --profile small --seed 42
       - name: End-to-end and failure scenario tests

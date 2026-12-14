@@ -1,0 +1,56 @@
+# Known limitations
+
+## Execution status
+- No Snowflake or Google Cloud resource has been created. Everything under `snowflake/` and
+  `terraform/` is validated offline only (sqlfluff parse/lint, `terraform validate`,
+  `terraform test` with mock providers). Grants, task graphs, Snowpipe, schema evolution,
+  dynamic table refresh, policies, Time Travel, cloning and performance are unverified until
+  the steps in [cloud-execution-plan.md](cloud-execution-plan.md) are executed.
+- dbt models compile and run on DuckDB; the Snowflake branches of the cross-database macros,
+  the dynamic table materialization, query tags and contract type mapping are unverified.
+- No performance or cost figure in this repository is measured on Snowflake; the
+  methodology and scripts exist, results tables are empty by design.
+
+## Local simulation
+- The DuckDB path reproduces documented Snowflake semantics (COPY load metadata, stream
+  offsets, transactional CDC) but is not Snowflake. Differences are listed in
+  [local-development.md](local-development.md), for example: local files that failed to load
+  are retried on every run, and `_RAW_SEQ` exists only locally.
+
+## Domain and metrics
+- Month-end snapshots: a customer who starts and churns within the same month never appears
+  in MRR or movements. This is the standard trade-off of month-end MRR.
+- Constant-currency MRR uses fixed planning rates; changing them restates history. Spot-rate
+  MRR and an FX movement bucket are not implemented.
+- Segment and region in `mart_mrr_movements` are point-in-time (as of each month end). The
+  company-level identity is exact, but a per-segment identity does not hold in a month where
+  a customer moves between segments, because there are no segment transfer buckets.
+- Revenue recognition is a straight-line daily allocation of invoice lines at the
+  invoice-date rate. It ignores credit notes, contract modifications, variable consideration
+  and uncollectible-invoice accounting; it is not ASC 606 / IFRS 15 compliant. Tax is out of
+  scope.
+- The simulated billing provider supports percent discounts only, one billing interval per
+  subscription and per-seat prices. Usage events cover only the last 14 to 90 days of the
+  window to keep volumes manageable.
+
+## Reliability
+- dbt runs tests after a model is materialized, so a mart can be replaced before its own tests
+  fail. Financial identities are therefore tested on intermediate models before marts are
+  built, and rollback uses Time Travel; a full write-audit-publish (build into a clone, then
+  swap) is not implemented.
+- The dbt incremental watermark on `CLEAN._CDC_PROCESSED_AT` relies on CLEAN having a single
+  serialized writer (the CDC task). Ad-hoc writes to CLEAN outside the procedures break that
+  assumption; replays and backfills therefore go through RAW and the stream.
+- Streams that are not consumed within the retention plus `MAX_DATA_EXTENSION_TIME_IN_DAYS`
+  (default 14 days) become stale and must be recreated (runbook provided).
+- Quarantined records need a manual fix before replay; there is no automatic correction.
+- GitHub Actions schedules are best-effort; there is no production orchestrator. OIDC tokens
+  for the dbt CI connection are short-lived (about 5 minutes), so long runs rely on
+  connection reuse.
+
+## Security and cost
+- Masking policies, row access policies and data classification require Enterprise edition;
+  they are optional examples and are not applied by default.
+- Resource monitors cap warehouses only. Snowpipe (and any serverless feature) needs budgets
+  and usage monitoring instead. Creating resource monitors requires `ACCOUNTADMIN`.
+- dbt model contracts on Snowflake enforce `not_null` only; other constraints are metadata.

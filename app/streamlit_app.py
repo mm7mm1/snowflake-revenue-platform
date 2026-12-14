@@ -86,7 +86,7 @@ def render_mrr(monthly: pd.DataFrame) -> None:
         )
         .properties(height=260)
     )
-    st.altair_chart(trend, use_container_width=True)
+    st.altair_chart(trend, width="stretch")
 
     st.subheader("MRR movements")
     movements = monthly.melt(
@@ -131,7 +131,7 @@ def render_mrr(monthly: pd.DataFrame) -> None:
         )
         .properties(height=300)
     )
-    st.altair_chart(bars, use_container_width=True)
+    st.altair_chart(bars, width="stretch")
     with st.expander("Monthly reconciliation table"):
         st.dataframe(
             monthly[
@@ -178,7 +178,7 @@ def render_retention() -> None:
         )
         .properties(height=420)
     )
-    st.altair_chart(heatmap, use_container_width=True)
+    st.altair_chart(heatmap, width="stretch")
 
 
 def render_cash_and_payments() -> None:
@@ -220,7 +220,7 @@ def render_cash_and_payments() -> None:
         )
         .properties(height=300)
     )
-    st.altair_chart(lines, use_container_width=True)
+    st.altair_chart(lines, width="stretch")
     st.caption(
         "Annual invoices make invoiced and collected amounts lumpy; recognized revenue spreads "
         "them over the service period. Recognition here is a simplification, not ASC 606."
@@ -263,7 +263,7 @@ def render_cash_and_payments() -> None:
         )
         .properties(height=260)
     )
-    st.altair_chart(chart, use_container_width=True)
+    st.altair_chart(chart, width="stretch")
 
 
 def render_accounts() -> None:
