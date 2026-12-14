@@ -1,0 +1,56 @@
+[sqlfluff]
+dialect = snowflake
+# Files are Snowflake CLI templates (<% name %>). The placeholder templater substitutes the
+# sample values below so that the rendered SQL can be parsed and linted offline.
+templater = placeholder
+max_line_length = 120
+# Excluded rules and why:
+# - AM04 (ambiguous column count): RESULT_SCAN, SHOW output and INFORMATION_SCHEMA table
+#   functions are read with SELECT * on purpose in operational queries.
+# - RF04 (keywords as identifiers): the binding specification names columns SOURCE, STATUS,
+#   SIZE etc.; renaming them would break the contract shared with dbt and the local path.
+# - CP02 (identifier case): object and column names are upper case as in the specification,
+#   CTE names and aliases lower case. sqlfluff cannot express that split (its "aliases" policy
+#   also matches column definitions), and Snowflake resolves unquoted names case-insensitively.
+# - ST06 (select target order): column order follows the target table order in INSERT ... SELECT.
+# - LT05 is kept, with a 120 character limit; long string literals inside $$ bodies are not
+#   checked because sqlfluff treats dollar-quoted bodies as opaque strings.
+exclude_rules = AM04, CP02, RF04, ST06
+
+[sqlfluff:indentation]
+indent_unit = space
+tab_space_size = 4
+
+[sqlfluff:rules:capitalisation.keywords]
+capitalisation_policy = upper
+
+[sqlfluff:rules:capitalisation.functions]
+extended_capitalisation_policy = upper
+
+[sqlfluff:rules:capitalisation.literals]
+capitalisation_policy = upper
+
+[sqlfluff:rules:capitalisation.types]
+extended_capitalisation_policy = upper
+
+[sqlfluff:templater:placeholder]
+param_regex = <%\s*(?P<param_name>\w+)\s*%>
+# Sample values used only for offline parsing; real values come from snow sql -D.
+env = DEV
+gcs_bucket = example-project-srp-dev-landing
+pubsub_subscription = projects/example-project/subscriptions/srp-dev-usage-snowpipe
+source = billing
+from_date = 2025-01-01
+to_date = 2025-01-07
+force = FALSE
+error_code = CONTRACT_VIOLATION
+dry_run = TRUE
+resolution = KEPT_ORIGINAL
+lab_id = 20261214T120000Z
+run_id = bench001
+bench_customers = 30000
+bench_days = 730
+bench_usage_rows = 20000000
+seed = 42
+credit_price_usd = 3.00
+approval = PERF-APPROVAL-EXAMPLE
