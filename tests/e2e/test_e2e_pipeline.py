@@ -1,0 +1,442 @@
+"""End-to-end local pipeline on the `tiny` profile: generator -> load -> CDC -> dbt -> verify.
+
+Each test states the production failure it rehearses. dbt-dependent tests skip when the dbt
+project is absent; generator-dependent tests skip when `srp generate` is unavailable.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import re
+import shutil
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import duckdb
+import pytest
+
+from srp.local.cdc import BILLING_CDC, USAGE_CDC, run_cdc
+from srp.local.db import connect
+from srp.local.errors import PipelineError
+from srp.local.loader import load_landing
+from srp.local.manifest import BILLING, parse_utc
+from srp.local.pipeline import run_dbt, run_generator
+from srp.quality.verify import verify_against_truth, verify_golden
+
+pytestmark = pytest.mark.e2e
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DBT_DIR = REPO_ROOT / "dbt"
+# Columns that legitimately differ between two builds of the same data (run metadata).
+VOLATILE = re.compile(
+    r"(_cdc_|watermark|loaded_at|ingested_at|processed_at|batch_id|invocation|_dbt_|run_at|"
+    r"built_at|updated_at)"
+)
+COMPARED_SCHEMAS = ("core", "marts")
+
+
+@dataclass(frozen=True)
+class Dataset:
+    landing: Path
+    truth: Path
+    manifest: list[dict[str, object]]
+    anomalies: list[dict[str, str]]
+
+    def copy_landing(self, target: Path) -> Path:
+        shutil.copytree(self.landing, target)
+        return target
+
+    def delivered(self, path: str) -> list[datetime]:
+        return [parse_utc(str(e["delivered_at"])) for e in self.manifest if e["path"] == path]
+
+    def anomaly_files(self, anomaly_type: str, prefix: str = "billing/") -> list[str]:
+        return sorted(
+            {
+                a["file"]
+                for a in self.anomalies
+                if a["anomaly_type"] == anomaly_type and a["file"].startswith(prefix)
+            }
+        )
+
+
+@pytest.fixture(scope="session")
+def tiny(tmp_path_factory, requires_generator) -> Dataset:
+    root = tmp_path_factory.mktemp("tiny")
+    run_generator(profile="tiny", seed=None, landing=root / "landing", truth=root / "truth")
+    manifest_path = root / "landing" / "_manifests" / "deliveries.jsonl"
+    manifest = [json.loads(line) for line in manifest_path.read_text().splitlines() if line]
+    with (root / "truth" / "anomalies.csv").open(newline="") as handle:
+        anomalies = list(csv.DictReader(handle))
+    return Dataset(root / "landing", root / "truth", manifest, anomalies)
+
+
+def ingest(db_path: Path, landing: Path, *, until: datetime | None = None) -> None:
+    conn = connect(db_path)
+    try:
+        load_landing(conn, landing, until=until)
+        run_cdc(conn, BILLING_CDC)
+        run_cdc(conn, USAGE_CDC)
+    finally:
+        conn.close()
+
+
+def build(db_path: Path, **kwargs) -> None:
+    run_dbt(
+        "build", db_path=db_path, project_dir=DBT_DIR, profiles_dir=DBT_DIR, capture=True, **kwargs
+    )
+
+
+def assert_matches_truth(db_path: Path, truth: Path) -> None:
+    report = verify_against_truth(db_path, truth)
+    assert report.ok, report.render()
+
+
+def mart_snapshot(db_path: Path) -> dict[str, list[tuple]]:
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        tables = conn.execute(
+            "SELECT table_schema, table_name FROM information_schema.tables "
+            "WHERE table_type = 'BASE TABLE' AND table_schema IN ('core', 'marts') "
+            "ORDER BY 1, 2"
+        ).fetchall()
+        snapshot: dict[str, list[tuple]] = {}
+        for schema, table in tables:
+            columns = [
+                r[0]
+                for r in conn.execute(f'DESCRIBE "{schema}"."{table}"').fetchall()
+                if not VOLATILE.search(r[0])
+            ]
+            select = ", ".join(f'"{c}"' for c in columns)
+            rows = conn.execute(f'SELECT {select} FROM "{schema}"."{table}"').fetchall()
+            snapshot[f"{schema}.{table}"] = sorted(rows, key=repr)
+        return snapshot
+    finally:
+        conn.close()
+
+
+def assert_same_marts(actual: Path, expected: Path) -> None:
+    left, right = mart_snapshot(actual), mart_snapshot(expected)
+    assert sorted(left) == sorted(right)
+    assert left, "no core/marts tables found"
+    different = [name for name in left if left[name] != right[name]]
+    assert not different, f"tables differ from the full build: {different}"
+
+
+def cutoffs(dataset: Dataset, fractions: tuple[float, ...]) -> list[datetime]:
+    stamps = sorted(parse_utc(str(e["delivered_at"])) for e in dataset.manifest)
+    return [stamps[int(len(stamps) * f)] for f in fractions]
+
+
+@pytest.fixture(scope="session")
+def full_ingest(tiny: Dataset, tmp_path_factory) -> Path:
+    """All deliveries loaded and CDC'd once; no dbt (RAW/CLEAN/QUARANTINE assertions)."""
+    db = tmp_path_factory.mktemp("ingest") / "warehouse.duckdb"
+    ingest(db, tiny.landing)
+    return db
+
+
+@pytest.fixture(scope="session")
+def full_build(full_ingest: Path, requires_dbt, tmp_path_factory) -> Path:
+    db = tmp_path_factory.mktemp("full") / "warehouse.duckdb"
+    shutil.copy(full_ingest, db)
+    build(db)
+    return db
+
+
+# --- happy path ---------------------------------------------------------------------------
+
+
+def test_full_pipeline_matches_truth(full_build: Path, tiny: Dataset) -> None:
+    assert_matches_truth(full_build, tiny.truth)
+
+
+def test_incremental_cutoffs_equal_full_build_and_truth(tiny, full_build, tmp_path) -> None:
+    db = tmp_path / "incremental.duckdb"
+    for until in [*cutoffs(tiny, (0.33, 0.66)), None]:
+        ingest(db, tiny.landing, until=until)
+        build(db)
+    assert_same_marts(db, full_build)
+    assert_matches_truth(db, tiny.truth)
+
+
+def _golden_landing() -> Path | None:
+    golden = REPO_ROOT / "tests" / "golden"
+    for candidate in (golden / "landing", golden):
+        if (candidate / "_manifests").is_dir() or (candidate / "billing").is_dir():
+            return candidate
+    return None
+
+
+def test_golden_scenarios_match_expected(requires_dbt, tmp_path) -> None:
+    golden = REPO_ROOT / "tests" / "golden"
+    landing = _golden_landing()
+    if landing is None or not list(golden.glob("expected_*.csv")):
+        pytest.skip("tests/golden has no landing files or expected_*.csv yet")
+    db = tmp_path / "golden.duckdb"
+    ingest(db, landing)
+    build(db)
+    report = verify_golden(db, golden)
+    assert report.ok, report.render()
+
+
+# --- controlled failure scenarios -----------------------------------------------------------
+
+
+def test_missing_source_file_is_detected_and_recovers(tiny, requires_dbt, tmp_path) -> None:
+    """Scenario 1: a delivered billing file is missing from the landing zone."""
+    landing = tiny.copy_landing(tmp_path / "landing")
+    # The billing file (not itself an anomaly) with the most subscription, invoice and payment
+    # events certainly carries data the truth depends on; price-only files do not.
+    anomaly_files = {a["file"] for a in tiny.anomalies}
+    relevant = ("subscription.", "invoice.", "payment.")
+
+    def weight(path: str) -> int:
+        lines = (tiny.landing / path).read_text().splitlines()
+        return sum(1 for line in lines if json.loads(line)["event_type"].startswith(relevant))
+
+    candidates = {
+        str(e["path"])
+        for e in tiny.manifest
+        if str(e["path"]).startswith("billing/") and e["path"] not in anomaly_files
+    }
+    missing = max(sorted(candidates), key=weight)
+    stash = tmp_path / "stash.jsonl"
+    shutil.move(landing / missing, stash)
+    db = tmp_path / "w.duckdb"
+
+    conn = connect(db)
+    batch = load_landing(conn, landing, sources=[BILLING]).batches[0]
+    conn.close()
+    assert batch.status == "PARTIAL"
+    assert batch.error_class == "SOURCE_MISSING"
+    ingest(db, landing)
+    # Detected either by a dbt data test (build fails) or by the truth comparison.
+    try:
+        build(db)
+    except PipelineError as exc:
+        assert "TRANSFORM_FAILED" in str(exc)
+    else:
+        assert not verify_against_truth(db, tiny.truth).ok, "missing data must not verify"
+
+    shutil.move(stash, landing / missing)
+    ingest(db, landing)
+    build(db)
+    assert_matches_truth(db, tiny.truth)
+
+
+def test_duplicate_billing_events_are_deduplicated(full_ingest: Path, tiny: Dataset) -> None:
+    """Scenario 2: at-least-once delivery, duplicate events and re-delivered files."""
+    duplicates = {a["event_id"] for a in tiny.anomalies if a["anomaly_type"] == "DUPLICATE_EVENT"}
+    assert duplicates, "generator injected no DUPLICATE_EVENT anomalies"
+    conn = duckdb.connect(str(full_ingest), read_only=True)
+    try:
+        counts = conn.execute(
+            "SELECT event_id, count(*) FROM clean.billing_events GROUP BY 1 HAVING count(*) > 1"
+        ).fetchall()
+        assert counts == []
+        present = {
+            r[0] for r in conn.execute("SELECT event_id FROM clean.billing_events").fetchall()
+        } | {
+            r[0] for r in conn.execute("SELECT event_id FROM clean.product_usage_events").fetchall()
+        }
+        assert duplicates <= present
+        duplicates_seen = conn.execute("SELECT sum(rows_duplicate) FROM ops.cdc_runs").fetchone()[0]
+        assert duplicates_seen >= len(duplicates)
+        skipped = conn.execute(
+            "SELECT count(*) FROM ops.file_load_audit WHERE status = 'SKIPPED_ALREADY_LOADED'"
+        ).fetchone()[0]
+        expected_skips = len(
+            {a["file"] for a in tiny.anomalies if a["anomaly_type"] == "DUPLICATE_FILE"}
+        )
+        assert skipped >= expected_skips
+    finally:
+        conn.close()
+
+
+def test_corrupted_file_is_isolated(tiny, requires_dbt, tmp_path) -> None:
+    """Scenario 3: a structurally corrupt file (invalid UTF-8) among good files."""
+    landing = tiny.copy_landing(tmp_path / "landing")
+    bad = "billing/events/date=2025-06-02/billing_events_20250602T000000Z_999.jsonl"
+    (landing / bad).parent.mkdir(parents=True, exist_ok=True)
+    (landing / bad).write_bytes(b'{"event_id": "evt_corrupt", "name": "\xc3\x28"}\n')
+    manifest = landing / "_manifests" / "deliveries.jsonl"
+    entry = {"path": bad, "delivered_at": "2025-06-02T00:30:00Z", "source": "billing", "records": 1}
+    lines = manifest.read_text().splitlines()
+    manifest.write_text("\n".join([*lines, json.dumps(entry)]) + "\n")
+    db = tmp_path / "w.duckdb"
+
+    conn = connect(db)
+    batch = load_landing(conn, landing, sources=[BILLING]).batches[0]
+    conn.close()
+    failed = [f for f in batch.files if f.status == "LOAD_FAILED"]
+    assert batch.status == "PARTIAL"
+    assert [f.path for f in failed] == [bad]
+    ingest(db, landing)
+    build(db)
+    assert_matches_truth(db, tiny.truth)
+
+
+def test_invalid_json_lines_are_quarantined(full_ingest: Path, tiny: Dataset) -> None:
+    """Scenario 3b: truncated lines inside otherwise good files."""
+    injected = [a for a in tiny.anomalies if a["anomaly_type"] == "INVALID_JSON"]
+    assert injected
+    conn = duckdb.connect(str(full_ingest), read_only=True)
+    try:
+        quarantined = conn.execute(
+            "SELECT count(*) FROM (SELECT * FROM quarantine.billing_events_rejected UNION ALL "
+            "SELECT * FROM quarantine.product_usage_events_rejected) "
+            "WHERE error_code = 'INVALID_JSON'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert quarantined == len(injected)
+
+
+def test_late_subscription_changes_and_corrections(tiny, full_build, tmp_path) -> None:
+    """Scenarios 4 and 7: late files and historical corrections arrive after a dbt build."""
+    late = tiny.anomaly_files("LATE_FILE") + tiny.anomaly_files("HISTORICAL_CORRECTION")
+    assert late, "generator injected no late billing files or corrections"
+    first_arrival = min(min(tiny.delivered(path)) for path in late)
+    db = tmp_path / "w.duckdb"
+    ingest(db, tiny.landing, until=first_arrival - timedelta(seconds=1))
+    build(db)
+    ingest(db, tiny.landing)
+    build(db)
+    assert_same_marts(db, full_build)
+    assert_matches_truth(db, tiny.truth)
+    conn = duckdb.connect(str(db), read_only=True)
+    try:
+        superseded = conn.execute(
+            "SELECT count(*) FROM clean.billing_events WHERE event_id IN "
+            "(SELECT supersedes_event_id FROM clean.billing_events)"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    corrections = [a for a in tiny.anomalies if a["anomaly_type"] == "HISTORICAL_CORRECTION"]
+    assert superseded >= (1 if corrections else 0)
+
+
+def test_failed_transformation_keeps_downstream_marts(full_build, tmp_path) -> None:
+    """Scenario 5: one intermediate model fails on demand; downstream marts keep content."""
+    if not any("simulate_failure_model" in p.read_text() for p in DBT_DIR.rglob("*.sql")):
+        pytest.skip(
+            "dbt project has no `simulate_failure_model` var guard; the test needs a model "
+            "that raises when var('simulate_failure_model') names it"
+        )
+    db = tmp_path / "w.duckdb"
+    shutil.copy(full_build, db)
+    before = mart_snapshot(db)
+    with pytest.raises(PipelineError, match="TRANSFORM_FAILED"):
+        build(db, dbt_vars={"simulate_failure_model": "int_mrr_movements"})
+    after = mart_snapshot(db)
+    for name in ("marts.mart_mrr_movements", "marts.mart_mrr_monthly"):
+        assert after[name] == before[name], name
+
+
+def test_bad_fx_value_fails_transformation_and_keeps_marts(tiny, full_build, tmp_path) -> None:
+    """Scenario 5b: a malformed rate passes the VARCHAR landing and breaks the FX models.
+
+    dbt skips everything downstream of the failure, so the marts keep the last good build;
+    the operator removes the bad file's RAW rows and the next build is correct again.
+    """
+    landing = tiny.copy_landing(tmp_path / "landing")
+    bad = "fx/rates/date=2025-12-27/fx_rates_20251227.csv"
+    assert not (landing / bad).exists()
+    (landing / bad).parent.mkdir(parents=True, exist_ok=True)
+    (landing / bad).write_text(
+        "rate_date,currency,rate_to_usd,published_at\n2025-12-26,EUR,n/a,2025-12-27T10:00:00Z\n"
+    )
+    manifest = landing / "_manifests" / "deliveries.jsonl"
+    entry = {"path": bad, "delivered_at": "2025-12-27T10:30:00Z", "source": "fx", "records": 1}
+    manifest.write_text(manifest.read_text() + json.dumps(entry) + "\n")
+    db = tmp_path / "w.duckdb"
+    shutil.copy(full_build, db)
+    before = mart_snapshot(db)
+
+    ingest(db, landing)
+    with pytest.raises(PipelineError, match="TRANSFORM_FAILED"):
+        build(db)
+    after = mart_snapshot(db)
+    assert (
+        after["marts.mart_revenue_summary_monthly"] == before["marts.mart_revenue_summary_monthly"]
+    )
+
+    conn = connect(db)
+    conn.execute("DELETE FROM raw.fx_rates WHERE _source_file = ?", [bad])
+    conn.close()
+    build(db)
+    assert_matches_truth(db, tiny.truth)
+
+
+def test_unexpected_schema_changes_are_absorbed(full_ingest: Path, tiny: Dataset) -> None:
+    """Scenario 6: CRM column added mid-window, billing schema_version 2 fields."""
+    conn = duckdb.connect(str(full_ingest), read_only=True)
+    try:
+        evolved = conn.execute(
+            "SELECT column_name FROM ops.schema_evolution_log WHERE table_name = 'raw.crm_accounts'"
+        ).fetchall()
+        versions = conn.execute(
+            "SELECT DISTINCT schema_version FROM clean.billing_events ORDER BY 1"
+        ).fetchall()
+    finally:
+        conn.close()
+    if any(a["anomaly_type"] == "SCHEMA_DRIFT" for a in tiny.anomalies):
+        assert evolved == [("customer_tier",)]
+        assert versions == [(1,), (2,)]
+
+
+def test_interrupted_incremental_processing_recovers(tiny, full_build, tmp_path) -> None:
+    """Scenario 8: load and CDC crash mid-batch during an incremental run, then retry."""
+    db = tmp_path / "w.duckdb"
+    ingest(db, tiny.landing, until=cutoffs(tiny, (0.5,))[0])
+    build(db)
+    conn = connect(db)
+    try:
+        with pytest.raises(PipelineError, match="LOAD_FAILED"):
+            load_landing(conn, tiny.landing, sources=[BILLING], fail_after_files=2)
+        load_landing(conn, tiny.landing)
+        for fault in ("after_merge", "before_commit"):
+            with pytest.raises(PipelineError, match="CDC_FAILED"):
+                run_cdc(conn, BILLING_CDC, fail_at=fault)
+        run_cdc(conn, BILLING_CDC)
+        run_cdc(conn, USAGE_CDC)
+    finally:
+        conn.close()
+    build(db)
+    assert_same_marts(db, full_build)
+    assert_matches_truth(db, tiny.truth)
+
+
+def test_invalid_business_data_is_quarantined(full_ingest: Path, tiny: Dataset) -> None:
+    """Scenario 9: contract violations (negative quantity, unknown currency, ...)."""
+    injected = {a["event_id"] for a in tiny.anomalies if a["anomaly_type"] == "CONTRACT_VIOLATION"}
+    assert injected
+    conn = duckdb.connect(str(full_ingest), read_only=True)
+    try:
+        rejected = {
+            r[0]
+            for r in conn.execute(
+                "SELECT event_id FROM quarantine.billing_events_rejected "
+                "WHERE error_code = 'CONTRACT_VIOLATION' UNION SELECT event_id "
+                "FROM quarantine.product_usage_events_rejected "
+                "WHERE error_code = 'CONTRACT_VIOLATION'"
+            ).fetchall()
+        }
+        leaked = conn.execute(
+            "SELECT count(*) FROM clean.billing_events WHERE list_contains(?, event_id)",
+            [sorted(injected)],
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert injected <= rejected
+    assert leaked == 0
+
+
+@pytest.mark.skip(
+    reason="Failed deployments (scenario 10) need a Snowflake account; see the deployment "
+    "runbook in docs/runbooks/ and .github/workflows/deploy-snowflake.yml"
+)
+def test_failed_deployment_is_rolled_back() -> None:
+    """Scenario 10: not locally meaningful."""

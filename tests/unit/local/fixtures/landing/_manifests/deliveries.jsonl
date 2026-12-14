@@ -1,0 +1,10 @@
+{"path": "billing/events/date=2024-03-01/billing_events_20240301T100000Z_001.jsonl", "delivered_at": "2024-03-01T11:00:00Z", "source": "billing", "records": 5}
+{"path": "product/usage/date=2024-03-01/usage_events_20240301T10Z_001.jsonl", "delivered_at": "2024-03-01T11:05:00Z", "source": "product", "records": 4}
+{"path": "fx/rates/date=2024-03-01/fx_rates_20240301.csv", "delivered_at": "2024-03-01T16:30:00Z", "source": "fx", "records": 2}
+{"path": "crm/accounts/date=2024-03-01/crm_accounts_20240301.csv", "delivered_at": "2024-03-01T23:00:00Z", "source": "crm", "records": 2}
+{"path": "billing/events/date=2024-03-02/billing_events_20240302T100000Z_001.jsonl", "delivered_at": "2024-03-02T11:00:00Z", "source": "billing", "records": 3}
+{"path": "billing/events/date=2024-03-01/billing_events_20240301T100000Z_001.jsonl", "delivered_at": "2024-03-02T12:00:00Z", "source": "billing", "records": 5}
+{"path": "crm/accounts/date=2024-03-02/crm_accounts_20240302.csv", "delivered_at": "2024-03-02T23:00:00Z", "source": "crm", "records": 1}
+{"path": "product/usage/date=2024-03-02/usage_events_20240302T10Z_001.jsonl", "delivered_at": "2024-03-02T11:05:00Z", "source": "product", "records": 2}
+{"path": "billing/events/date=2024-03-05/billing_events_20240302T090000Z_001.jsonl", "delivered_at": "2024-03-05T08:00:00Z", "source": "billing", "records": 3}
+{"path": "billing/events/date=2024-03-06/billing_events_20240306T100000Z_001.jsonl", "delivered_at": "2024-03-06T10:30:00Z", "source": "billing", "records": 3}
