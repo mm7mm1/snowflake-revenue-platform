@@ -60,8 +60,8 @@ Object privileges are granted per schema both `ON ALL` (existing objects) and `O
 |---|---|---|---|
 | `RAW_RW` | RAW, CLEAN, QUARANTINE, OPS | USAGE; CREATE TABLE, STREAM, TASK, PIPE, PROCEDURE | tables: SELECT, INSERT, UPDATE, DELETE, TRUNCATE; views, streams: SELECT; procedures: USAGE; tasks, pipes: MONITOR, OPERATE; RAW stages and file formats: USAGE |
 | `RAW_R` | RAW, CLEAN, QUARANTINE, OPS | USAGE | tables, views: SELECT; tasks, pipes: MONITOR |
-| `ANALYTICS_RW` | STAGING, INTERMEDIATE, CORE, MARTS | USAGE; CREATE TABLE, VIEW, DYNAMIC TABLE | tables: SELECT + DML; views: SELECT; dynamic tables: SELECT, MONITOR, OPERATE |
-| `ANALYTICS_R` | STAGING, INTERMEDIATE, CORE, MARTS | USAGE | tables, views, dynamic tables: SELECT |
+| `ANALYTICS_RW` | STAGING, INTERMEDIATE, CORE, MARTS, MONITORING | USAGE; CREATE TABLE, VIEW, DYNAMIC TABLE | tables: SELECT + DML; views: SELECT; dynamic tables: SELECT, MONITOR, OPERATE |
+| `ANALYTICS_R` | STAGING, INTERMEDIATE, CORE, MARTS, MONITORING | USAGE | tables, views, dynamic tables: SELECT |
 | `MARTS_R` | CORE, MARTS | USAGE | tables, views, dynamic tables: SELECT |
 
 Every database role also has USAGE on the database. `ANALYTICS_RW` additionally gets USAGE on

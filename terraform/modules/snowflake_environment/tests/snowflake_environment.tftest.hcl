@@ -91,8 +91,8 @@ run "all_schemas_use_managed_access" {
   command = plan
 
   assert {
-    condition     = length(snowflake_schema.this) == 9
-    error_message = "Expected the nine schemas of spec 3."
+    condition     = length(snowflake_schema.this) == 10
+    error_message = "Expected the ten schemas of spec 3."
   }
 
   assert {
@@ -119,7 +119,7 @@ run "environment_objects_are_owned_by_the_owner_role" {
   }
 
   assert {
-    condition     = length(snowflake_grant_ownership.schema) == 9 && length(snowflake_grant_ownership.warehouse) == 3
+    condition     = length(snowflake_grant_ownership.schema) == 10 && length(snowflake_grant_ownership.warehouse) == 3
     error_message = "Every schema and warehouse needs an ownership transfer."
   }
 

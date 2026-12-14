@@ -15,12 +15,13 @@ locals {
     INTERMEDIATE = "dbt intermediate models."
     CORE         = "Dimensions and facts."
     MARTS        = "Analytics marts."
+    MONITORING   = "dbt data quality models (volume, drift, duplicates, reconciliation)."
     SECURITY     = "Policies and mapping tables."
   }
   schema_fqn = { for s in keys(local.schemas) : s => format("\"%s\".\"%s\"", local.database_name, s) }
 
   ingest_schemas    = ["RAW", "CLEAN", "QUARANTINE", "OPS"]
-  analytics_schemas = ["STAGING", "INTERMEDIATE", "CORE", "MARTS"]
+  analytics_schemas = ["STAGING", "INTERMEDIATE", "CORE", "MARTS", "MONITORING"]
   marts_schemas     = ["CORE", "MARTS"]
 
   # Spec 3.4. Timeouts bound runaway statements; auto-suspend stays at the 60 s billing minimum.
@@ -52,8 +53,8 @@ locals {
   database_roles = {
     RAW_RW       = "Read/write on RAW, CLEAN, QUARANTINE, OPS."
     RAW_R        = "Read on RAW, CLEAN, QUARANTINE, OPS."
-    ANALYTICS_RW = "Build dbt models in STAGING, INTERMEDIATE, CORE, MARTS."
-    ANALYTICS_R  = "Read STAGING, INTERMEDIATE, CORE, MARTS."
+    ANALYTICS_RW = "Build dbt models in STAGING, INTERMEDIATE, CORE, MARTS, MONITORING."
+    ANALYTICS_R  = "Read STAGING, INTERMEDIATE, CORE, MARTS, MONITORING."
     MARTS_R      = "Read CORE and MARTS."
   }
   database_role_fqn = { for r in keys(local.database_roles) : r => format("\"%s\".\"%s\"", local.database_name, r) }
