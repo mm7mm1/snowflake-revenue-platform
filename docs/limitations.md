@@ -38,12 +38,31 @@
   fail. Financial identities are therefore tested on intermediate models before marts are
   built, and rollback uses Time Travel; a full write-audit-publish (build into a clone, then
   swap) is not implemented.
+- Daily incremental facts are range-replaced by a pre-hook delete followed by an append; the
+  two statements are not proven to be atomic on Snowflake, so readers of the daily facts can
+  briefly see replaced days missing (the next run converges if the append fails).
 - The dbt incremental watermark on `CLEAN._CDC_PROCESSED_AT` relies on CLEAN having a single
   serialized writer (the CDC task). Ad-hoc writes to CLEAN outside the procedures break that
   assumption; replays and backfills therefore go through RAW and the stream.
 - Streams that are not consumed within the retention plus `MAX_DATA_EXTENSION_TIME_IN_DAYS`
   (default 14 days) become stale and must be recreated (runbook provided).
 - Quarantined records need a manual fix before replay; there is no automatic correction.
+  Records that pass the contract gate but are wrong can only be superseded by the provider or
+  retracted (`OPS.SP_RETRACT_EVENT`); CLEAN stays insert-only.
+- Every deploy re-runs all idempotent migrations, and `V013__tasks.sql` leaves the task graphs
+  suspended until `operations/resume_tasks.sql` runs; nothing in the workflow resumes them.
+  This is deliberate for a cost-capped test account and would need a resume-and-verify step
+  (or versioned migrations with change detection) for a continuously running environment.
+- The optional Snowpipe keeps the pipe-only `ON_ERROR = SKIP_FILE`; the COPY documentation
+  warns it may not behave as expected on a table with streams, so partial loads are monitored
+  (`operations/pipe_status.sql`) rather than prevented.
+- Unverified Snowflake assumptions in the procedures (to be checked in the first cloud run,
+  [cloud-execution-plan.md](cloud-execution-plan.md)): data errors in a batch COPY surface
+  with SQLSTATE class 22 (otherwise the whole batch fails instead of falling back to per-file
+  loads); `INFER_SCHEMA` works inside an owner's rights procedure; stream offsets survive
+  `ALTER TABLE ... ADD COLUMN`; `METADATA$FILE_LAST_MODIFIED` is UTC.
+- Recognized revenue has unit tests but no independent oracle; MRR, movements, retention,
+  GRR/NRR, cash and payment health are compared with an oracle computed outside dbt.
 - GitHub Actions schedules are best-effort; there is no production orchestrator. OIDC tokens
   for the dbt CI connection are short-lived (about 5 minutes), so long runs rely on
   connection reuse.
@@ -54,3 +73,14 @@
 - Resource monitors cap warehouses only. Snowpipe (and any serverless feature) needs budgets
   and usage monitoring instead. Creating resource monitors requires `ACCOUNTADMIN`.
 - dbt model contracts on Snowflake enforce `not_null` only; other constraints are metadata.
+- `SRP_PROVISIONER` holds `MANAGE GRANTS` and `CREATE USER`, so whoever assumes it can grant
+  any privilege. It is limited to named administrators with SSO/MFA and no stored key; a
+  network policy and authentication policy are recommended in the bootstrap but not applied.
+- The optional Enterprise policy post-hook attaches masking after a model is rebuilt, so there
+  is a short window in which `MARTS_R` can read unmasked rows of a replaced table.
+- The Standard-edition pseudonymisation example (`security/05_standard_edition_alternative.sql`)
+  uses unsalted `SHA2` on email addresses, which a dictionary attack can reverse; a keyed HMAC
+  with a secret salt would be required before real personal data is used.
+- `PAYLOAD_HASH` is computed over the raw line bytes, so a re-delivery of the same event with
+  CRLF line endings or a different JSON key order is quarantined as `PAYLOAD_CONFLICT`
+  instead of being treated as a duplicate. The synthetic provider never does this.

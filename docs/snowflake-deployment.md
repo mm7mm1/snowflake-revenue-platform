@@ -54,6 +54,13 @@ Never edit a released `CREATE TABLE`: an existing table would silently keep the 
 CI (`.github/workflows/deploy-snowflake.yml`) runs `bash scripts/deploy_snowflake_sql.sh TEST`
 followed by steps 1 and 2; it must provide `SRP_GCS_BUCKET`.
 
+dbt run variables. DEV and TEST use the defaults: `as_of_date` is derived from the latest
+committed billing data (macro `get_as_of_date` in `dbt/macros/run_context.sql`) and
+`dunning_queue_target_lag` is null, so the dynamic table has no schedule and refreshes only
+when dbt runs. A scheduled production-like run passes both explicitly, for example
+`dbt build --vars '{as_of_date: "2025-08-31", dunning_queue_target_lag: "1 hour"}'`; the hourly
+refresh cost is in [cost-management.md](cost-management.md).
+
 ### OIDC token lifetime in CI
 
 `snowflakedb/snowflake-actions` with `use-oidc: true` requests one GitHub OIDC token, exports

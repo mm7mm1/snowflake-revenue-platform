@@ -3,7 +3,7 @@
 Concise progress log so work can resume after interruptions. Newest entries first.
 
 ## Current state
-- Phase: independent review and fixes (implementation complete).
+- Phase: implementation and independent review complete; awaiting approval for cloud execution.
 - Branch: `feature/revenue-platform` (main holds the initial scaffold).
 - Snowflake/GCP execution: none performed. No cloud credentials used. All cloud work is
   prepared but unverified until run against a personal account with approval.
@@ -20,7 +20,7 @@ Concise progress log so work can resume after interruptions. Newest entries firs
 | CI/CD | `.github/` | done (ci.yml green on GitHub except pending SQL job rerun) |
 | Streamlit demo | `app/` | done (AppTest smoke test) |
 | Documentation | `docs/`, `README.md` | done |
-| Independent review | n/a | in progress |
+| Independent review | n/a | done: 2 reviews, 0 critical, 8 high fixed; open items in docs/limitations.md |
 
 ## Decisions log (details in docs/adr)
 - One database per environment; schemas per layer; managed access everywhere.
@@ -30,8 +30,12 @@ Concise progress log so work can resume after interruptions. Newest entries firs
   operational freshness use case only.
 - Terraform for account-level objects and RBAC; versioned SQL for data-plane objects.
 - Local path: DuckDB + dbt-duckdb + Python simulation of COPY/stream semantics.
+- Review fixes (2026-12-15): range replacement for daily incremental facts; explicit CDC
+  contract gate with JSON Schema parity test; RAW row identity, idempotent quarantine, replay
+  lineage and event retraction; managed CRM schema evolution (task COPY does not support
+  table schema evolution); ABORT_STATEMENT with per-file fallback instead of SKIP_FILE;
+  provisioner used interactively with SSO/MFA instead of a stored key.
 
 ## Next steps
-1. Apply critical/high review findings, rerun tests.
-2. Push branch; main merge left to the owner.
-3. Cloud execution only after approval: docs/cloud-execution-plan.md.
+1. Owner merges `feature/revenue-platform` into main (PR) after reading the diff.
+2. Cloud execution only after approval: docs/cloud-execution-plan.md.
