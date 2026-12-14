@@ -158,3 +158,9 @@ variable "pii_reader_users" {
     error_message = "pii_reader_users requires enterprise_features_enabled = true."
   }
 }
+
+variable "grant_usage_viewer_to_engineer" {
+  description = "Grant SNOWFLAKE.USAGE_VIEWER to the engineer role for cost and history monitoring queries."
+  type        = bool
+  default     = true
+}

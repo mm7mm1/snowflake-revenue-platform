@@ -21,6 +21,8 @@ vars:
   # agree even if CDC commits while dbt is running.
   as_of_date: null
   snapshot_lookback_days: 3
+  # Re-examine CDC rows this many minutes before the stored watermark (see incremental_reprocess_from).
+  watermark_safety_minutes: 60
   usage_lookback_days: 3
   calendar_start_date: "2020-01-01"
   calendar_end_date: "2030-12-31"

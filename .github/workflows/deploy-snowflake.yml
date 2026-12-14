@@ -5,6 +5,9 @@
 #   a main-only deployment branch rule (repository settings, see docs/snowflake-deployment.md).
 # - Authentication: GitHub OIDC token exchanged through Snowflake workload identity federation
 #   for a TYPE = SERVICE user. No long-lived Snowflake secret is stored in GitHub.
+# - The CI user (Terraform: ci_oidc_subject, ci_granted_roles = ["TRANSFORMER", "OWNER"]) needs
+#   the TEST owner role because migrations create objects as SRP_TEST_OWNER. This is accepted
+#   for the disposable TEST environment only; DEV and PROD are deployed by a person.
 name: deploy-snowflake
 
 on:
@@ -40,6 +43,7 @@ jobs:
       SNOWFLAKE_USER: ${{ vars.SNOWFLAKE_CI_USER }}
       SRP_ENV: TEST
       SRP_DATABASE: SRP_TEST
+      SRP_GCS_BUCKET: ${{ vars.SRP_GCS_BUCKET }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -109,3 +109,41 @@ resource "snowflake_grant_privileges_to_account_role" "security_admin_schema" {
 
   depends_on = [snowflake_grant_ownership.schema]
 }
+
+# The security admin tests policies against real data, so it needs a warehouse and read
+# access to the schemas where policies are attached; it never gets write access there.
+resource "snowflake_grant_privileges_to_account_role" "security_admin_warehouse" {
+  count = var.security_admin_role_name == null ? 0 : 1
+
+  account_role_name = var.security_admin_role_name
+  privileges        = ["USAGE"]
+
+  on_account_object {
+    object_type = "WAREHOUSE"
+    object_name = snowflake_warehouse.this["ANALYTICS"].fully_qualified_name
+  }
+
+  depends_on = [snowflake_grant_ownership.warehouse]
+}
+
+resource "snowflake_grant_privileges_to_account_role" "security_admin_policy_schemas" {
+  for_each = var.security_admin_role_name == null ? toset([]) : toset(local.marts_schemas)
+
+  account_role_name = var.security_admin_role_name
+  privileges        = ["USAGE"]
+
+  on_schema {
+    schema_name = local.schema_fqn[each.key]
+  }
+
+  depends_on = [snowflake_grant_ownership.schema]
+}
+
+# Engineers read ACCOUNT_USAGE views (cost, query history, task history) through the
+# SNOWFLAKE.USAGE_VIEWER database role instead of IMPORTED PRIVILEGES on the whole database.
+resource "snowflake_grant_database_role" "engineer_usage_viewer" {
+  count = var.grant_usage_viewer_to_engineer ? 1 : 0
+
+  database_role_name = "\"SNOWFLAKE\".\"USAGE_VIEWER\""
+  parent_role_name   = snowflake_account_role.this["ENGINEER"].name
+}
