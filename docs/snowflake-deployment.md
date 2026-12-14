@@ -40,10 +40,11 @@ Never edit a released `CREATE TABLE`: an existing table would silently keep the 
 
 ## After the deploy
 
-1. `snow sql -f snowflake/tests/infrastructure_validation.sql -D env=<ENV>`: warehouses,
-   resource monitor assignment, managed access, future grants, task ownership. Resource
-   monitor quota and service user checks are skipped (not failed) unless run as
-   `SRP_PROVISIONER`.
+1. `snow sql -f snowflake/tests/infrastructure_validation.sql -D env=<ENV>` as
+   `SRP_<ENV>_OWNER`: warehouses, resource monitor assignment, quota and triggers (visible
+   through the `MONITOR` grant from Terraform; not visible or not assigned = FAIL), managed
+   access, future grants (including no write grants for `RAW_RW`), task ownership. Only the
+   service user check is skipped, because `OWNER` cannot list user grants.
 2. `snow sql -f snowflake/tests/permission_tests.sql -D env=<ENV>`: positive and negative
    tests per role; needs a user with `SRP_<ENV>_OWNER`.
 3. Resume the schedules only when the environment should run:
@@ -52,6 +53,27 @@ Never edit a released `CREATE TABLE`: an existing table would silently keep the 
 
 CI (`.github/workflows/deploy-snowflake.yml`) runs `bash scripts/deploy_snowflake_sql.sh TEST`
 followed by steps 1 and 2; it must provide `SRP_GCS_BUCKET`.
+
+### OIDC token lifetime in CI
+
+`snowflakedb/snowflake-actions` with `use-oidc: true` requests one GitHub OIDC token, exports
+it as `SNOWFLAKE_TOKEN` for the rest of the job, and reuses an existing `SNOWFLAKE_TOKEN`
+instead of refreshing it. GitHub does not document the token lifetime, and Snowflake checks the
+token whenever a connection is opened, while the job opens connections for 45 minutes (one per
+migration in the deploy script, then validation, dbt and permission tests). Therefore:
+
+- `scripts/oidc_token.sh` mints a fresh token from `ACTIONS_ID_TOKEN_REQUEST_URL` with the
+  audience the action configured (`SNOWFLAKE_AUDIENCE`), masks it and exports it; outside
+  GitHub Actions it does nothing.
+- The deploy script calls it before every `snow sql`; every workflow step that connects
+  sources it first.
+- dbt opens its connections at the start of a run and reuses them (`reuse_connections`, four
+  threads), so the token only has to be valid while they are opened. Residual risk: a dbt run
+  that needs a new connection late (a thread whose connection dropped) can still fail
+  authentication; re-running the workflow is safe because every step is idempotent.
+
+[GitHub OIDC reference](https://docs.github.com/en/actions/reference/security/oidc). Not run:
+the workflow has not been executed against an account.
 
 ## Optional Snowpipe for product usage
 
@@ -84,7 +106,11 @@ bash -n scripts/deploy_snowflake_sql.sh
 `snowflake/.sqlfluff` sets the Snowflake dialect and the placeholder templater for `<% name %>`
 with sample values; a one-line `.sqlfluff` at the repository root selects the templater because
 sqlfluff accepts that setting only from the working directory. Excluded rules and the reasons
-are in the file. sqlfluff treats `$$ ... $$` procedure bodies as opaque strings, so the SQL
-inside them is not linted; it was parsed statement by statement with a throwaway script during
-development. Parsing proves syntax only: object names, privileges and runtime behaviour are
+are in the file; `large_file_skip_byte_limit` is raised because the load and CDC procedures
+exceed sqlfluff's default 20 kB skip limit, which would otherwise skip those files silently.
+sqlfluff treats `$$ ... $$` procedure bodies as opaque strings, so the SQL inside them is not
+linted. On 2026-12-15 every DML statement inside the V007-V015 procedure bodies (bind variables
+replaced by literals) and sample renderings of the dynamically built COPY, INFER_SCHEMA and
+ALTER TABLE statements were parsed with sqlfluff's Snowflake dialect by a throwaway script,
+without errors; the Scripting constructs around them (DECLARE, LET, FOR, EXCEPTION) were not. Parsing proves syntax only: object names, privileges and runtime behaviour are
 unverified until the SQL runs on an account.

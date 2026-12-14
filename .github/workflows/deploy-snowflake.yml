@@ -4,7 +4,9 @@
 # - The GitHub environment "snowflake-test" must be configured with required reviewers and
 #   a main-only deployment branch rule (repository settings, see docs/snowflake-deployment.md).
 # - Authentication: GitHub OIDC token exchanged through Snowflake workload identity federation
-#   for a TYPE = SERVICE user. No long-lived Snowflake secret is stored in GitHub.
+#   for a TYPE = SERVICE user. No long-lived Snowflake secret is stored in GitHub. The action
+#   mints the token once; every step that connects mints a fresh one first
+#   (scripts/oidc_token.sh), because the token lifetime is short and not documented.
 # - The CI user (Terraform: ci_oidc_subject, ci_granted_roles = ["TRANSFORMER", "OWNER"]) needs
 #   the TEST owner role because migrations create objects as SRP_TEST_OWNER. This is accepted
 #   for the disposable TEST environment only; DEV and PROD are deployed by a person.
@@ -55,20 +57,31 @@ jobs:
         with:
           use-oidc: true
       - name: Connectivity check
-        run: snow sql -x -q "select current_user(), current_role(), current_database()"
+        run: |
+          source scripts/oidc_token.sh && srp_refresh_oidc_token
+          snow sql -x -q "select current_user(), current_role(), current_database()"
       - name: SQL migrations (idempotent)
         if: inputs.run_migrations
         run: bash scripts/deploy_snowflake_sql.sh TEST
       - name: Infrastructure validation
-        run: snow sql -x -f snowflake/tests/infrastructure_validation.sql -D env=TEST
+        run: |
+          source scripts/oidc_token.sh && srp_refresh_oidc_token
+          snow sql -x -f snowflake/tests/infrastructure_validation.sql -D env=TEST
       - name: dbt source freshness
-        run: uv run dbt source freshness --target ci --project-dir dbt --profiles-dir dbt
+        run: |
+          source scripts/oidc_token.sh && srp_refresh_oidc_token
+          uv run dbt source freshness --target ci --project-dir dbt --profiles-dir dbt
+      # dbt opens its connections at the start of the run and reuses them (profiles.yml), so a
+      # token minted here only has to be valid while those connections are opened.
       - name: dbt build (models, tests, reconciliation)
         run: |
+          source scripts/oidc_token.sh && srp_refresh_oidc_token
           uv run dbt build --target ci --project-dir dbt --profiles-dir dbt \
             ${{ inputs.full_refresh && '--full-refresh' || '' }}
       - name: Permission tests (positive and negative)
-        run: snow sql -x -f snowflake/tests/permission_tests.sql -D env=TEST
+        run: |
+          source scripts/oidc_token.sh && srp_refresh_oidc_token
+          snow sql -x -f snowflake/tests/permission_tests.sql -D env=TEST
       - name: Rollback guidance on failure
         if: failure()
         run: |

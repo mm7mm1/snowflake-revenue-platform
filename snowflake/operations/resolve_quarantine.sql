@@ -1,10 +1,12 @@
--- Close quarantine rows that will not be replayed: PAYLOAD_CONFLICT after the decision to keep
--- the first delivered version (KEPT_ORIGINAL), or genuinely bad records (DISCARDED).
+-- Dismiss quarantine records that will not be replayed (spec 3.2: RESOLUTION = 'DISMISSED'):
+-- PAYLOAD_CONFLICT after the decision to keep the CLEAN version, or genuinely bad records that
+-- the source will re-deliver. Who dismissed is in the query history; RESOLVED_AT is when.
 -- Run: snow sql -f snowflake/operations/resolve_quarantine.sql -D env=DEV -D source=billing
---        -D error_code=PAYLOAD_CONFLICT -D resolution=KEPT_ORIGINAL
---        -D from_date=2025-01-01 -D to_date=2025-01-08 -D dry_run=TRUE
+--        -D error_code=PAYLOAD_CONFLICT -D from_date=2025-01-01 -D to_date=2025-01-08
+--        -D dry_run=TRUE
 -- dry_run=TRUE previews and updates nothing. The update is reversible (set RESOLVED_AT and
--- RESOLUTION back to NULL); RAW and CLEAN are never touched.
+-- RESOLUTION back to NULL); RAW and CLEAN are never touched. To remove a wrong CLEAN row use
+-- snowflake/operations/retract_event.sql instead.
 USE ROLE SRP_<% env %>_OWNER;
 USE DATABASE SRP_<% env %>;
 USE WAREHOUSE SRP_<% env %>_INGEST_WH;
@@ -34,11 +36,10 @@ LIMIT 200;
 UPDATE QUARANTINE.BILLING_EVENTS_REJECTED
 SET
     RESOLVED_AT = CURRENT_TIMESTAMP(),
-    RESOLUTION = '<% resolution %>:' || CURRENT_USER() || ':' || TO_VARCHAR(CURRENT_DATE())
+    RESOLUTION = 'DISMISSED'
 WHERE
     '<% source %>' = 'billing'
     AND NOT <% dry_run %>
-    AND '<% resolution %>' IN ('KEPT_ORIGINAL', 'DISCARDED')
     AND RESOLVED_AT IS NULL
     AND ERROR_CODE = '<% error_code %>'
     AND QUARANTINED_AT >= '<% from_date %>'::TIMESTAMP_TZ
@@ -47,11 +48,10 @@ WHERE
 UPDATE QUARANTINE.PRODUCT_USAGE_EVENTS_REJECTED
 SET
     RESOLVED_AT = CURRENT_TIMESTAMP(),
-    RESOLUTION = '<% resolution %>:' || CURRENT_USER() || ':' || TO_VARCHAR(CURRENT_DATE())
+    RESOLUTION = 'DISMISSED'
 WHERE
     '<% source %>' = 'usage'
     AND NOT <% dry_run %>
-    AND '<% resolution %>' IN ('KEPT_ORIGINAL', 'DISCARDED')
     AND RESOLVED_AT IS NULL
     AND ERROR_CODE = '<% error_code %>'
     AND QUARANTINED_AT >= '<% from_date %>'::TIMESTAMP_TZ

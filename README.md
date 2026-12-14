@@ -49,7 +49,9 @@ Details: [architecture](docs/architecture.md), [specification](docs/specificatio
   validate the marts on every CI run ([testing.md](docs/testing.md)).
 - **Least privilege.** Database roles as access roles, account roles as functional roles,
   managed access schemas, future grants, service users with key-pair or OIDC workload
-  identity; no workload uses `ACCOUNTADMIN` ([security-rbac.md](docs/security-rbac.md)).
+  identity; no workload uses `ACCOUNTADMIN`. Provisioning uses a privileged role that only
+  named administrators assume interactively with SSO/MFA
+  ([security-rbac.md](docs/security-rbac.md)).
 - **Cost control.** XSMALL warehouses with 60 s auto-suspend, warehouse-backed tasks capped by
   resource monitors, query tags for attribution ([cost-management.md](docs/cost-management.md)).
 

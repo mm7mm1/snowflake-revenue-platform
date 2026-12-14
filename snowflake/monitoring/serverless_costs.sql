@@ -9,6 +9,11 @@
 -- role with the SNOWFLAKE database role USAGE_VIEWER, which an administrator grants once:
 --   GRANT DATABASE ROLE SNOWFLAKE.USAGE_VIEWER TO ROLE SRP_<ENV>_ENGINEER;
 -- The views are account-wide; every query filters on the SRP_<ENV>_ prefix.
+-- The Snowpipe query joins ACCOUNT_USAGE.PIPES, which USAGE_VIEWER does not cover (it needs
+-- SNOWFLAKE.OBJECT_VIEWER); without it that query fails and the others still run. The dynamic
+-- table refresh history shows only dynamic tables the role owns or can MONITOR, so run that
+-- part as SRP_<ENV>_TRANSFORMER (owner) if ENGINEER sees no rows (privilege not verified).
+-- https://docs.snowflake.com/en/sql-reference/snowflake-db-roles
 USE ROLE SRP_<% env %>_ENGINEER;
 USE DATABASE SRP_<% env %>;
 USE WAREHOUSE SRP_<% env %>_ANALYTICS_WH;

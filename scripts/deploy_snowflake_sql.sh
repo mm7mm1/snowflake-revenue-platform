@@ -69,6 +69,8 @@ fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
+# shellcheck source=scripts/oidc_token.sh
+source "${REPO_ROOT}/scripts/oidc_token.sh"
 
 CONN_ARGS=()
 if [[ -n "${CONNECTION}" ]]; then
@@ -123,6 +125,9 @@ SQL
         continue
     fi
     echo "applying ${file} (sha256 ${checksum:0:12})"
+    # Each snow sql call opens a new connection; in GitHub Actions it gets a fresh OIDC token
+    # (no-op elsewhere). See scripts/oidc_token.sh.
+    srp_refresh_oidc_token
     if ! "${cmd[@]}" >"${WORK_DIR}/out.log" 2>&1; then
         tail -n 40 "${WORK_DIR}/out.log" >&2
         echo "error: ${file} failed; earlier files are applied and recorded with deploy id ${DEPLOY_ID}." >&2

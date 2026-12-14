@@ -107,9 +107,12 @@ SELECT
     (SELECT COUNT(*) FROM SRP_<% env %>_RECOVERY_LAB_<% lab_id %>_PIT.CLEAN.PRODUCT_USAGE_EVENTS) AS pit_rows,
     $live_rows AS pre_deploy_rows;
 
--- In production the point-in-time database replaces the broken objects schema by schema, e.g.
---   ALTER SCHEMA SRP_DEV.CLEAN SWAP WITH SRP_DEV_PIT.CLEAN;
--- followed by stream recreation and validation; see docs/recovery.md.
+-- In production the point-in-time copy replaces the broken objects. ALTER SCHEMA ... SWAP WITH is
+-- documented for two schemas without saying whether they may live in different databases, so
+-- do not rely on SRP_DEV.CLEAN SWAP WITH SRP_DEV_PIT.CLEAN; clone the PIT schema into SRP_DEV
+-- first (CREATE SCHEMA SRP_DEV.CLEAN_PIT CLONE SRP_DEV_PIT.CLEAN), then swap within SRP_DEV,
+-- recreate streams and validate; see docs/recovery.md.
+-- https://docs.snowflake.com/en/sql-reference/sql/alter-schema
 
 SELECT *
 FROM LAB_META.VALIDATION_RESULTS

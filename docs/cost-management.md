@@ -24,6 +24,7 @@ measured. Replace them with `snowflake/monitoring/warehouse_metering.sql` output
 | usage CDC (triggered) | ~15 s + 60 s tail | ~0.021 |
 | daily reference load (CRM, FX) | ~30 s + 60 s tail | ~0.025 |
 | dbt build | ~6 min | ~0.10 |
+| dynamic table refresh `MART_DUNNING_QUEUE`, scheduled (production `target_lag` 1 hour) | ~10 s + 60 s tail when CLEAN or FX changed | ~0.02 |
 | CI deployment: migrations, infrastructure and permission tests | ~3 min of warehouse time | ~0.05 |
 
 ## Monthly estimates
@@ -44,6 +45,29 @@ Cost in currency = credits x `P`. Conclusions:
   `USER_TASK_MINIMUM_TRIGGER_INTERVAL_IN_SECONDS = 900` bounds it to 96 runs per day; raise it
   if freshness allows (docs/slo.md).
 - TEST (quota 10) supports roughly 60 CI pipeline runs per month at these assumptions.
+
+## Dynamic table refresh
+
+`MARTS.MART_DUNNING_QUEUE` is the only dynamic table. Its refreshes run on the warehouse set in
+its definition (the transform warehouse by default), so they are capped by the resource monitor,
+and they are billed like any query on that warehouse, including the 60 s minimum when the
+refresh resumes it. If neither `CLEAN.BILLING_EVENTS` nor `RAW.FX_RATES` changed since the last
+refresh, Snowflake skips it without resuming the warehouse (cloud services only). Change
+tracking on the two base tables (V014) adds a little storage per changed row.
+[Dynamic table cost](https://docs.snowflake.com/en/user-guide/dynamic-tables-cost),
+[target lag](https://docs.snowflake.com/en/user-guide/dynamic-tables-target-lag).
+
+| Setting (`dunning_queue_target_lag`) | When it refreshes | Monthly credits (XSMALL) |
+|---|---|---|
+| unset (default; DEV, TEST, CI) | scheduler disabled; only the `ALTER DYNAMIC TABLE ... REFRESH` that dbt issues on each run | inside the dbt build estimate (a few seconds per run) |
+| `'1 hour'` (production) | at most hourly, but only when billing or FX data changed; billing loads hourly, so in practice up to 24 per day | up to ~24 x 0.02 x 30 = **~14** if each refresh resumes the warehouse alone; less when it overlaps other work on the same warehouse |
+| `'downstream'` | never on its own: with no downstream dynamic table Snowflake does not refresh it, and dbt skips an unchanged dynamic table whose scheduler is enabled | 0, but the mart goes stale; not used |
+
+The production figure is an upper bound from the per-run assumption, not a measurement. A
+reinitialization (after `CREATE OR REPLACE` or a likely `SWAP WITH` of a base table, see
+[recovery.md](recovery.md)) is a full refresh and costs more than an incremental one. Watch
+actual refresh credits with `snowflake/monitoring/serverless_costs.sql` (dynamic table section)
+and `warehouse_metering.sql`.
 
 ## Controls
 

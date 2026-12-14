@@ -19,9 +19,19 @@ variable "snowflake_account_name" {
 }
 
 variable "snowflake_provisioner_user" {
-  description = "Terraform service user created by terraform/bootstrap/bootstrap.sql."
+  description = "Named administrator (TYPE = PERSON, SSO or MFA) granted SRP_PROVISIONER by terraform/bootstrap/bootstrap.sql. Terraform runs interactively as this person; there is no Terraform service user."
   type        = string
-  default     = "SRP_TERRAFORM_SVC"
+}
+
+variable "snowflake_provisioner_authenticator" {
+  description = "Interactive authenticator for the provisioner: EXTERNALBROWSER (SSO) or USERNAMEPASSWORDMFA (password + MFA)."
+  type        = string
+  default     = "EXTERNALBROWSER"
+
+  validation {
+    condition     = contains(["EXTERNALBROWSER", "USERNAMEPASSWORDMFA"], var.snowflake_provisioner_authenticator)
+    error_message = "Use EXTERNALBROWSER (SSO) or USERNAMEPASSWORDMFA; SRP_PROVISIONER is a privileged role and must not be used with a stored key."
+  }
 }
 
 variable "manage_resource_monitor" {
@@ -47,8 +57,9 @@ variable "snowflake_account_admin_authenticator" {
   default     = "EXTERNALBROWSER"
 
   validation {
-    condition     = contains(["EXTERNALBROWSER", "USERNAME_PASSWORD_MFA"], var.snowflake_account_admin_authenticator)
-    error_message = "Use EXTERNALBROWSER (SSO) or USERNAME_PASSWORD_MFA; ACCOUNTADMIN must not use a stored key."
+    # Provider value names: https://registry.terraform.io/providers/snowflakedb/snowflake/latest/docs#authenticator
+    condition     = contains(["EXTERNALBROWSER", "USERNAMEPASSWORDMFA"], var.snowflake_account_admin_authenticator)
+    error_message = "Use EXTERNALBROWSER (SSO) or USERNAMEPASSWORDMFA; ACCOUNTADMIN must not use a stored key."
   }
 }
 
@@ -117,13 +128,18 @@ variable "service_user_network_policy" {
 }
 
 variable "ci_oidc_subject" {
-  description = "GitHub Actions OIDC subject; non-null creates the CI service user."
+  description = "GitHub Actions OIDC subject repo:<owner>/<repo>:environment:<environment>; non-null creates the CI service user."
   type        = string
   default     = null
+
+  validation {
+    condition     = var.ci_oidc_subject == null || can(regex("^repo:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:environment:[^:*]+$", var.ci_oidc_subject))
+    error_message = "ci_oidc_subject must be repo:<owner>/<repo>:environment:<environment> (no branch, pull_request or wildcard subjects)."
+  }
 }
 
 variable "ci_granted_roles" {
-  description = "Functional roles of the CI service user (first = default role)."
+  description = "Functional roles of the CI service user (first = default role). OWNER is meant for TEST only, where deployments are approval-gated (docs/security-rbac.md)."
   type        = list(string)
   default     = ["TRANSFORMER"]
 }

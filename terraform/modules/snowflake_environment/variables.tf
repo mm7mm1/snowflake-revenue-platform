@@ -114,9 +114,16 @@ variable "service_user_network_policy" {
 }
 
 variable "ci_oidc_subject" {
-  description = "GitHub Actions OIDC subject (e.g. repo:<owner>/<repo>:environment:<env>). Non-null creates SRP_<ENV>_CI_SVC with workload identity federation."
+  description = "GitHub Actions OIDC subject repo:<owner>/<repo>:environment:<env>. Non-null creates SRP_<ENV>_CI_SVC with workload identity federation."
   type        = string
   default     = null
+
+  # Only environment subjects: a branch or pull_request subject would let any workflow run on
+  # that ref assume the CI user, bypassing the environment's required reviewers.
+  validation {
+    condition     = var.ci_oidc_subject == null || can(regex("^repo:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:environment:[^:*]+$", var.ci_oidc_subject))
+    error_message = "ci_oidc_subject must be repo:<owner>/<repo>:environment:<environment> (no branch, pull_request or wildcard subjects)."
+  }
 }
 
 variable "ci_oidc_audiences" {

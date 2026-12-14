@@ -29,7 +29,9 @@ WHERE
     )
 ORDER BY STARTED_AT DESC;
 
--- Files skipped by ON_ERROR = SKIP_FILE, with the first parser error.
+-- Files not loaded (data error isolated by the per-file COPY fallback, unsafe name, unreadable
+-- or invalid CRM header), with the first error. Scheduled loads skip such a file until it is
+-- re-delivered (newer LAST_MODIFIED) or loaded with a date range.
 SELECT
     a.SOURCE,
     a.FILE_NAME,

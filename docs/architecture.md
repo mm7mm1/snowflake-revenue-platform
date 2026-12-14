@@ -79,7 +79,7 @@ sequenceDiagram
     participant D as dbt build (scheduled CI job)
     participant M as CORE / MARTS
 
-    T->>G: COPY INTO with METADATA$ columns, ON_ERROR = SKIP_FILE
+    T->>G: COPY INTO with METADATA$ columns, ON_ERROR = ABORT_STATEMENT (per-file retry isolates bad files)
     G-->>R: new lines (load metadata skips already-loaded files)
     T->>C: child task runs after COPY
     C->>S: INSERT INTO buffer SELECT FROM stream (consumes offset)

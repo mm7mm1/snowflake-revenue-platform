@@ -1,12 +1,14 @@
-# Default configuration: the Terraform service user with key-pair (JWT) authentication.
-# The private key comes only from the environment (SNOWFLAKE_PRIVATE_KEY and, if it is
-# encrypted, SNOWFLAKE_PRIVATE_KEY_PASSPHRASE); it is never written to a file here.
+# Default configuration: a named administrator using SRP_PROVISIONER, authenticated
+# interactively (SSO in the browser, or password + MFA). SRP_PROVISIONER can create
+# databases, warehouses, roles, users and integrations and holds MANAGE GRANTS, so it is a
+# privileged admin role: it is not given to a service user with a stored key, and Terraform
+# for Snowflake is not run from CI. No credential is read from files or variables here.
 provider "snowflake" {
   organization_name        = var.snowflake_organization_name
   account_name             = var.snowflake_account_name
   user                     = var.snowflake_provisioner_user
   role                     = "SRP_PROVISIONER"
-  authenticator            = "SNOWFLAKE_JWT"
+  authenticator            = var.snowflake_provisioner_authenticator
   preview_features_enabled = []
 }
 

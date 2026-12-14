@@ -2,9 +2,11 @@
 -- Run: snow sql -x -f snowflake/tests/infrastructure_validation.sql -D env=TEST
 -- Output: one row per check (CHECK_NAME, OBJECT_NAME, EXPECTED, ACTUAL, PASSED); the last
 -- statement raises when any PASSED is FALSE, so the command exits non-zero.
--- PASSED is NULL (SKIPPED) when the running role cannot see the object: resource monitors and
--- service users are owned by SRP_PROVISIONER. Run the file with that role (or ACCOUNTADMIN)
--- for full coverage; with SRP_<ENV>_OWNER, as in CI, those checks are skipped, not failed.
+-- Runs as SRP_<ENV>_OWNER, as in CI. The resource monitor is owned by ACCOUNTADMIN (only it can
+-- create monitors); Terraform grants MONITOR on it to SRP_<ENV>_OWNER, so a monitor that this
+-- role cannot see, or a warehouse without it, FAILS the run: spend control is not optional.
+-- The service user check stays SKIPPED (PASSED NULL) because SRP_<ENV>_OWNER cannot list user
+-- grants; run that section as SECURITYADMIN for coverage.
 -- Expected values come from spec 3, 3.4 and 3.5.
 USE ROLE SRP_<% env %>_OWNER;
 USE DATABASE SRP_<% env %>;
@@ -125,7 +127,9 @@ BEGIN
 END;
 $$;
 
--- 3. Resource monitor quota and triggers (visible to SRP_PROVISIONER / ACCOUNTADMIN only).
+-- 3. Resource monitor quota and triggers. Visible to SRP_<ENV>_OWNER through the MONITOR grant
+--    (terraform/modules/snowflake_environment/warehouses.tf); not visible means FAIL.
+--    https://docs.snowflake.com/en/user-guide/resource-monitors
 EXECUTE IMMEDIATE $$
 DECLARE
     monitors INTEGER;
@@ -138,7 +142,7 @@ BEGIN
     IF (monitors = 0) THEN
         INSERT INTO OPS.TMP_INFRA_CHECKS
         SELECT 'resource_monitor_quota', 'SRP_<% env %>_RM', :expected_quota,
-            'SKIPPED: not visible to ' || CURRENT_ROLE(), NULL;
+            'not visible to ' || CURRENT_ROLE() || ' (missing monitor or missing MONITOR grant)', FALSE;
     ELSE
         INSERT INTO OPS.TMP_INFRA_CHECKS
         WITH m AS (
@@ -165,8 +169,8 @@ BEGIN
 EXCEPTION
     WHEN OTHER THEN
         INSERT INTO OPS.TMP_INFRA_CHECKS
-        SELECT 'resource_monitor_quota', 'SRP_<% env %>_RM', :expected_quota, 'SKIPPED: ' || LEFT(:SQLERRM, 300), NULL;
-        RETURN 'resource monitor skipped';
+        SELECT 'resource_monitor_quota', 'SRP_<% env %>_RM', :expected_quota, 'error: ' || LEFT(:SQLERRM, 300), FALSE;
+        RETURN 'resource monitor check failed';
 END;
 $$;
 
@@ -302,7 +306,17 @@ SELECT
     TO_VARCHAR(COUNT(*)) AS actual_value,
     COUNT(*) = 0 AS passed
 FROM OPS.TMP_INFRA_FUTURE_GRANTS
-WHERE SCHEMA_NAME = 'SECURITY';
+WHERE SCHEMA_NAME = 'SECURITY'
+UNION ALL
+-- The ingestion role writes only through owner's rights procedures (platform review M4).
+SELECT
+    'raw_rw_has_no_future_write_grants' AS check_name,
+    'RAW_RW' AS object_name,
+    '0' AS expected_value,
+    TO_VARCHAR(COUNT(*)) AS actual_value,
+    COUNT(*) = 0 AS passed
+FROM OPS.TMP_INFRA_FUTURE_GRANTS
+WHERE GRANTEE = 'RAW_RW' AND PRIVILEGE IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE');
 
 -- 7. EXECUTE TASK only on the ingestion role; tasks owned by it and on the ingest warehouse.
 EXECUTE IMMEDIATE $$

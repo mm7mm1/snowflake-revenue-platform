@@ -11,7 +11,7 @@ project**: the configuration is validated and tested offline only (see Validatio
 ```
 terraform/
   bootstrap/
-    bootstrap.sql        one-time, run by an administrator: SRP_PROVISIONER + SRP_TERRAFORM_SVC
+    bootstrap.sql        one-time, run by an administrator: SRP_PROVISIONER, granted to named admins
     teardown.sql         manual reverse of the bootstrap
   modules/
     snowflake_environment/   database, schemas, warehouses, resource monitor, roles, grants, users
@@ -42,6 +42,14 @@ upgrades are deliberate (`terraform init -upgrade`, review, commit the lock file
 Only stable Snowflake provider resources are used and `preview_features_enabled = []` is set
 explicitly. `snowflake_execute` (stable) is used once, for the resource monitor assignment.
 
+Drift limitation: the warehouses have `ignore_changes = [resource_monitor]` because the monitor
+is assigned under `ACCOUNTADMIN` by `snowflake_execute`, and `snowflake_execute` does not re-run
+when the account drifts. So Terraform does not notice a monitor that someone unset or changed.
+The post-deployment `snowflake/tests/infrastructure_validation.sql` does: it runs as
+`SRP_<ENV>_OWNER`, which Terraform grants `MONITOR` on the monitor, and fails when a warehouse is
+not on `SRP_<ENV>_RM` or the monitor (quota, triggers) is not visible. Repair with
+`terraform apply -replace='module.snowflake_environment.snowflake_execute.assign_resource_monitor["<WH>"]'`.
+
 ## Terraform vs SQL
 
 Summary of [ADR 0005](adr/0005-terraform-vs-sql-provisioning.md): Terraform owns what changes
@@ -63,12 +71,16 @@ Interface between the two:
 
 ## Authentication
 
-- Default provider: `SRP_TERRAFORM_SVC` with role `SRP_PROVISIONER`, `authenticator =
-  "SNOWFLAKE_JWT"`, `organization_name` + `account_name` from tfvars. The private key is read
-  from `SNOWFLAKE_PRIVATE_KEY` (and `SNOWFLAKE_PRIVATE_KEY_PASSPHRASE` if encrypted) and never
-  appears in files; provider configuration is not stored in state.
+- Default provider: a named administrator (`snowflake_provisioner_user`) with role
+  `SRP_PROVISIONER`, interactive authentication (`snowflake_provisioner_authenticator`:
+  `EXTERNALBROWSER` for SSO, default, or `USERNAMEPASSWORDMFA`; anything else fails validation).
+  `SRP_PROVISIONER` is a privileged administrator role (it holds `MANAGE GRANTS`, see
+  [security-rbac.md](security-rbac.md#privilege-rationale)), so it is not given to a service
+  user with a stored key and Snowflake Terraform does not run in CI. No credential is stored in
+  files, variables or state.
 - `snowflake.account_admin` alias: role `ACCOUNTADMIN`, a named administrator, interactive
-  authentication (`EXTERNALBROWSER` or `USERNAME_PASSWORD_MFA`). Used only for the resource
+  authentication (`EXTERNALBROWSER` or `USERNAMEPASSWORDMFA`, the provider's value names:
+  [authenticator](https://registry.terraform.io/providers/snowflakedb/snowflake/latest/docs#authenticator)). Used only for the resource
   monitor and its warehouse assignment, because Snowflake lets only `ACCOUNTADMIN` create
   resource monitors and assign warehouses to them. Each plan/apply with
   `manage_resource_monitor = true` therefore needs that administrator; with `false` the
@@ -76,7 +88,9 @@ Interface between the two:
   `CREATE RESOURCE MONITOR SRP_<ENV>_RM WITH CREDIT_QUOTA = <quota> TRIGGERS ON 75 PERCENT DO
   NOTIFY ON 90 PERCENT DO NOTIFY ON 100 PERCENT DO SUSPEND ON 110 PERCENT DO
   SUSPEND_IMMEDIATE;` followed by `ALTER WAREHOUSE <wh> SET RESOURCE_MONITOR = SRP_<ENV>_RM`
-  for the three warehouses.
+  for the three warehouses, plus `GRANT MONITOR ON RESOURCE MONITOR SRP_<ENV>_RM TO ROLE
+  SRP_<ENV>_OWNER` so that the infrastructure validation can see it. With `true`, Terraform
+  issues that grant itself (`resource_monitor_to_owner`).
 - Google: Application Default Credentials (`gcloud auth application-default login` or
   workload identity). No key files.
 
@@ -99,12 +113,15 @@ private keys; restrict the bucket to the operators anyway.
 
 Each step is a manual operator action; none has been executed in this repository.
 
-1. **Bootstrap** (administrator): replace the public key placeholder and run
-   `terraform/bootstrap/bootstrap.sql` (creates `SRP_PROVISIONER`, `SRP_TERRAFORM_SVC`).
+1. **Bootstrap** (administrator): replace the `<platform-admin-user>` placeholder and run
+   `terraform/bootstrap/bootstrap.sql` (creates `SRP_PROVISIONER` and grants it to the named
+   administrators; recommended network and authentication policies are commented there).
+   Deployments bootstrapped with the earlier key-pair user drop `SRP_TERRAFORM_SVC` after
+   switching `snowflake_provisioner_user` to a person.
 2. **State bucket** as above; copy `backend.hcl.example` and `terraform.tfvars.example`.
 3. **First apply** per environment:
    ```bash
-   export SNOWFLAKE_PRIVATE_KEY="$(cat <path-outside-repo>/srp_terraform_key.p8)"
+   # snowflake_provisioner_user names the administrator; a browser window opens for SSO
    terraform -chdir=terraform/envs/dev init -backend-config=backend.hcl
    terraform -chdir=terraform/envs/dev plan -out=dev.tfplan
    terraform -chdir=terraform/envs/dev apply dev.tfplan
@@ -122,7 +139,8 @@ Each step is a manual operator action; none has been executed in this repository
 ## Validation
 
 Offline, no credentials, no backend. The `terraform` job in `.github/workflows/ci.yml` runs
-fmt, both validates and the `snowflake_environment` tests:
+fmt, both validates and `terraform test` in all four directories
+(`modules/snowflake_environment`, `modules/gcs_landing`, `envs/dev`, `envs/test`):
 
 ```bash
 terraform fmt -check -recursive terraform
@@ -133,14 +151,16 @@ terraform -chdir=terraform/modules/gcs_landing init -backend=false && terraform 
 terraform -chdir=terraform/envs/dev test && terraform -chdir=terraform/envs/test test
 ```
 
-Results on 2026-12-14 with Terraform 1.9.8: fmt clean; both roots valid;
-`snowflake_environment` 14 passed, `gcs_landing` 4 passed, `envs/dev` 2 passed, `envs/test`
-2 passed. The tests use `mock_provider` blocks and `command = plan`, so they check
+Results on 2026-12-15 with Terraform 1.9.8: fmt clean; both roots valid;
+`snowflake_environment` 17 passed, `gcs_landing` 4 passed, `envs/dev` 4 passed, `envs/test`
+4 passed. The tests use `mock_provider` blocks and `command = plan`, so they check
 configuration-derived values: warehouse auto-suspend (<= 60 s, never 0), auto-resume,
-timeouts, assignment of every warehouse to the monitor and its triggers, managed access on
-every schema, ownership transfers, analyst isolation from RAW and intermediate layers, future
+timeouts, assignment of every warehouse to the monitor and its triggers, `MONITOR` on the
+monitor for `OWNER`, managed access on every schema, ownership transfers, analyst isolation from
+RAW and intermediate layers, no DML/`TRUNCATE`/stage access for `RAW_RW`, future
 plus `ON ALL` grants for every read schema, `EXECUTE TASK` scope, service users without a
-password attribute, OIDC settings of the CI user, bucket hardening and the notification prefix.
+password attribute, OIDC settings of the CI user and rejection of non-environment subjects,
+interactive-only provisioner authentication, bucket hardening and the notification prefix.
 Mutation check: copies of the module with auto-suspend 120, a missing monitor assignment, one
 schema without managed access, `RAW_R` granted to the analyst, `MARTS_R` on RAW, or no public
 key each failed the corresponding run. What the mocks cannot show is
@@ -181,4 +201,4 @@ the roots validate it.
    the environment sooner, bump `gcs_loader_role_version`.
 6. Bootstrap teardown is manual: after every environment is destroyed, an administrator runs
    `terraform/bootstrap/teardown.sql` (it starts with checks that nothing `SRP%` is left).
-   Terraform cannot remove the role and user it runs as.
+   Terraform cannot remove the role it runs as.

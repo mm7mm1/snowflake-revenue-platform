@@ -17,7 +17,9 @@ Facts that drive the decision (official docs, checked 2026-12-14):
 - Resource monitors cap warehouses only; Snowpipe is serverless and is not capped by them.
 
 ## Decision
-- Billing events: hourly task graph running `COPY INTO` (ON_ERROR = SKIP_FILE), followed by
+- Billing events: hourly task graph running `COPY INTO` (`ON_ERROR = ABORT_STATEMENT` per
+  chunk with a per-file fallback that isolates failed files; amended 2026-12-15 because
+  `ON_ERROR` is documented as unreliable for CSV loads into tables with streams), followed by
   the CDC procedure. Batch boundaries are explicit, every load is recorded in
   `OPS.INGESTION_BATCHES` / `OPS.FILE_LOAD_AUDIT`, and the spend is capped by the resource
   monitor. Hourly freshness meets the financial reporting SLO.

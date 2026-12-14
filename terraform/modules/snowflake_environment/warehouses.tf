@@ -15,6 +15,10 @@ resource "snowflake_warehouse" "this" {
   lifecycle {
     # The monitor is assigned by snowflake_execute.assign_resource_monitor under
     # ACCOUNTADMIN; without this the provisioner would try to unset it on every plan.
+    # Consequence: Terraform does not detect a monitor that was unset or changed outside
+    # Terraform, and snowflake_execute does not re-run on drift. Drift is caught after every
+    # deployment by snowflake/tests/infrastructure_validation.sql (warehouse_resource_monitor
+    # fails); repair with terraform apply -replace='<assign_resource_monitor address>'.
     ignore_changes = [resource_monitor]
   }
 }
@@ -50,8 +54,25 @@ resource "snowflake_resource_monitor" "this" {
   suspend_trigger           = 100
   suspend_immediate_trigger = 110
   notify_users              = length(var.resource_monitor_notify_users) > 0 ? var.resource_monitor_notify_users : null
-  # frequency/start_timestamp are left unset: Snowflake defaults to a monthly reset
-  # starting at creation, and the provider requires both or neither.
+  # frequency/start_timestamp are left unset (the provider requires both or neither). The
+  # default schedule resets used credits at the beginning of each calendar month, 00:00 UTC:
+  # https://docs.snowflake.com/en/user-guide/resource-monitors
+}
+
+# MONITOR lets SRP_<ENV>_OWNER see the monitor (SHOW RESOURCE MONITORS), so the post-deploy
+# infrastructure validation can confirm quota and triggers and fail when it cannot. Only
+# ACCOUNTADMIN can grant privileges on a resource monitor; MONITOR does not allow changes.
+resource "snowflake_grant_privileges_to_account_role" "resource_monitor_to_owner" {
+  count    = var.manage_resource_monitor ? 1 : 0
+  provider = snowflake.account_admin
+
+  account_role_name = snowflake_account_role.this["OWNER"].name
+  privileges        = ["MONITOR"]
+
+  on_account_object {
+    object_type = "RESOURCE MONITOR"
+    object_name = snowflake_resource_monitor.this[0].name
+  }
 }
 
 resource "snowflake_execute" "assign_resource_monitor" {

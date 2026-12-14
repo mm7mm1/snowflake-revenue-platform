@@ -139,8 +139,10 @@ resource "snowflake_grant_privileges_to_account_role" "security_admin_policy_sch
   depends_on = [snowflake_grant_ownership.schema]
 }
 
-# Engineers read ACCOUNT_USAGE views (cost, query history, task history) through the
-# SNOWFLAKE.USAGE_VIEWER database role instead of IMPORTED PRIVILEGES on the whole database.
+# Engineers read ACCOUNT_USAGE cost and usage views (metering, storage, pipe and task usage
+# history) through the SNOWFLAKE.USAGE_VIEWER database role instead of IMPORTED PRIVILEGES on
+# the whole database. It does not cover object metadata views such as PIPES (OBJECT_VIEWER) or
+# QUERY_HISTORY (GOVERNANCE_VIEWER): https://docs.snowflake.com/en/sql-reference/snowflake-db-roles
 resource "snowflake_grant_database_role" "engineer_usage_viewer" {
   count = var.grant_usage_viewer_to_engineer ? 1 : 0
 

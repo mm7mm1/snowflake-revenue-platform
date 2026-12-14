@@ -74,6 +74,20 @@ run "every_warehouse_is_assigned_to_the_resource_monitor" {
   }
 }
 
+run "owner_role_can_see_the_resource_monitor" {
+  command = plan
+
+  assert {
+    condition = (
+      snowflake_grant_privileges_to_account_role.resource_monitor_to_owner[0].account_role_name == "SRP_TEST_OWNER" &&
+      snowflake_grant_privileges_to_account_role.resource_monitor_to_owner[0].privileges == toset(["MONITOR"]) &&
+      snowflake_grant_privileges_to_account_role.resource_monitor_to_owner[0].on_account_object[0].object_type == "RESOURCE MONITOR" &&
+      snowflake_grant_privileges_to_account_role.resource_monitor_to_owner[0].on_account_object[0].object_name == "SRP_TEST_RM"
+    )
+    error_message = "SRP_TEST_OWNER needs MONITOR (only) on SRP_TEST_RM so the infrastructure validation can confirm it."
+  }
+}
+
 run "resource_monitor_can_be_left_to_an_administrator" {
   command = plan
 
@@ -82,7 +96,7 @@ run "resource_monitor_can_be_left_to_an_administrator" {
   }
 
   assert {
-    condition     = length(snowflake_resource_monitor.this) == 0 && length(snowflake_execute.assign_resource_monitor) == 0
+    condition     = length(snowflake_resource_monitor.this) == 0 && length(snowflake_execute.assign_resource_monitor) == 0 && length(snowflake_grant_privileges_to_account_role.resource_monitor_to_owner) == 0
     error_message = "No ACCOUNTADMIN resources may be planned when manage_resource_monitor is false."
   }
 }
@@ -180,6 +194,51 @@ run "every_read_schema_has_future_grants" {
   assert {
     condition     = keys(snowflake_grant_privileges_to_database_role.future_objects) == keys(snowflake_grant_privileges_to_database_role.existing_objects)
     error_message = "Each future grant needs a matching ON ALL grant for existing objects."
+  }
+}
+
+run "ingest_role_cannot_write_the_ingestion_layer" {
+  command = plan
+
+  assert {
+    condition = alltrue([
+      for k, g in snowflake_grant_privileges_to_database_role.existing_objects :
+      length(setintersection(g.privileges, toset(["INSERT", "UPDATE", "DELETE", "TRUNCATE"]))) == 0
+      if g.database_role_name == "\"SRP_TEST\".\"RAW_RW\""
+    ])
+    error_message = "RAW_RW must not hold DML or TRUNCATE: the owner's rights procedures write as SRP_TEST_OWNER."
+  }
+
+  assert {
+    condition = alltrue([
+      for k, g in snowflake_grant_privileges_to_database_role.future_objects :
+      length(setintersection(g.privileges, toset(["INSERT", "UPDATE", "DELETE", "TRUNCATE"]))) == 0
+      if g.database_role_name == "\"SRP_TEST\".\"RAW_RW\""
+    ])
+    error_message = "RAW_RW future grants must not include DML or TRUNCATE."
+  }
+
+  assert {
+    condition = alltrue([
+      for k, g in snowflake_grant_privileges_to_database_role.schema :
+      g.privileges == (endswith(g.on_schema[0].schema_name, "\"OPS\"") ? toset(["USAGE", "CREATE TASK"]) : toset(["USAGE"]))
+      if g.database_role_name == "\"SRP_TEST\".\"RAW_RW\""
+    ])
+    error_message = "RAW_RW schema privileges: USAGE everywhere, CREATE TASK only in OPS."
+  }
+
+  assert {
+    # Guards the filters above against matching nothing.
+    condition = (
+      length([for g in snowflake_grant_privileges_to_database_role.schema : g if g.database_role_name == "\"SRP_TEST\".\"RAW_RW\""]) == 4 &&
+      length([for g in snowflake_grant_privileges_to_database_role.existing_objects : g if g.database_role_name == "\"SRP_TEST\".\"RAW_RW\""]) == 12
+    )
+    error_message = "Expected 4 RAW_RW schema grants and 12 RAW_RW object grants (tables and views in 4 schemas, streams, procedures, tasks, pipes)."
+  }
+
+  assert {
+    condition     = length([for k, g in snowflake_grant_privileges_to_database_role.future_objects : k if g.database_role_name == "\"SRP_TEST\".\"RAW_RW\"" && contains(["STAGES", "FILE FORMATS"], g.on_schema_object[0].future[0].object_type_plural)]) == 0
+    error_message = "RAW_RW needs no stage or file format access; the procedures read the stage as OWNER."
   }
 }
 
@@ -288,6 +347,16 @@ run "rejects_unknown_environment" {
   }
 
   expect_failures = [var.environment]
+}
+
+run "rejects_branch_oidc_subject" {
+  command = plan
+
+  variables {
+    ci_oidc_subject = "repo:example-org/snowflake-revenue-platform:ref:refs/heads/main"
+  }
+
+  expect_failures = [var.ci_oidc_subject]
 }
 
 run "rejects_pem_formatted_public_key" {

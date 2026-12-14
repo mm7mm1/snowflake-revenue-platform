@@ -30,10 +30,14 @@ END;
 -- The dbt service role owns the mart tables and attaches the policy after each rebuild. APPLY
 -- on this one policy is narrower than the account-wide APPLY MASKING POLICY privilege; USAGE on
 -- the schema is needed to reference the policy and exposes no table (no SELECT is granted).
+-- SECURITY is a managed access schema owned by SRP_<ENV>_OWNER: only the schema owner (or a
+-- role with MANAGE GRANTS) can grant privileges on objects in it, so the policy owner
+-- (SRP_SECURITY_ADMIN) cannot issue this grant itself.
+-- https://docs.snowflake.com/en/user-guide/security-access-control-configure#creating-managed-access-schemas
 USE ROLE SRP_<% env %>_OWNER;
 GRANT USAGE ON SCHEMA SECURITY TO ROLE SRP_<% env %>_TRANSFORMER;
+GRANT APPLY ON MASKING POLICY SECURITY.PII_STRING_MASK TO ROLE SRP_<% env %>_TRANSFORMER;
 
 USE ROLE SRP_SECURITY_ADMIN;
-GRANT APPLY ON MASKING POLICY SECURITY.PII_STRING_MASK TO ROLE SRP_<% env %>_TRANSFORMER;
 
 DESCRIBE MASKING POLICY SECURITY.PII_STRING_MASK;

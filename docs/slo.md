@@ -11,7 +11,7 @@ against measurements.
 | Freshness, usage | minutes since the newest `CLEAN.PRODUCT_USAGE_EVENTS._INGESTED_AT` while files arrive | <= 45 min for 95 % of checks | same |
 | Freshness, CRM and FX | minutes since the last successful load batch | <= 26 h (daily load at 06:30 UTC) | same |
 | Completeness, files | landed files neither loaded nor recorded as failed after 2 h | 0 | `monitoring/files_landed_vs_loaded.sql` |
-| Completeness, CDC | `ROWS_READ = ROWS_INSERTED + ROWS_DUPLICATE + ROWS_QUARANTINED` per `CDC_RUNS` row | always (enforced by construction) | `OPS.CDC_RUNS` |
+| Completeness, CDC | `ROWS_READ = ROWS_INSERTED + ROWS_DUPLICATE + ROWS_QUARANTINED` per `CDC_RUNS` row, each count taken from its own classification, and `MERGE` row count = planned inserts | always: the CDC procedure raises and rolls back otherwise, so a violation shows as a `FAILED` run, not as a bad row | `OPS.CDC_RUNS` (`STATUS = 'FAILED'`, error `-20131`/`-20132`) |
 | Correctness, reconciliation | parseable RAW event ids neither in CLEAN, nor quarantined, nor pending in the stream | 0 | `monitoring/reconciliation_raw_clean.sql` |
 | Correctness, quarantine rate | quarantined / read per source and day | < 1 %, and no spike (3 x trailing 7-day average) | `monitoring/quarantine_growth.sql` |
 | Correctness, conflicts | unresolved `PAYLOAD_CONFLICT` rows older than 2 days | 0 | same |

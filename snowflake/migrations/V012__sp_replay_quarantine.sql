@@ -1,110 +1,172 @@
--- Quarantine replay after a fix in the CDC contract checks (for example a currency added to
--- the allowed list). Replayed lines go back through RAW and the stream so that CLEAN keeps a
--- single writer and the normal dedup, conflict and audit rules apply.
+-- Quarantine replay (spec 3.2). An operator submits a full corrected line per quarantine record
+-- into OPS.QUARANTINE_CORRECTIONS (snowflake/operations/replay_quarantine.sql); this procedure
+-- appends each corrected line to RAW so that it goes through the stream and the normal CDC gate,
+-- dedup and conflict rules. CLEAN keeps a single writer.
 --
--- Idempotency: rows are first tagged RESOLVED with a unique REPLAYED:<batch> marker and only
--- the tagged rows are copied to RAW, in one transaction, so a row is replayed at most once.
--- If a replayed line still fails, CDC writes a new unresolved quarantine row (new
--- _LOAD_BATCH_ID), which can be replayed after the next fix. If its EVENT_ID reached CLEAN in
--- the meantime, the MERGE skips it (same hash) or reports PAYLOAD_CONFLICT (different hash).
+-- A replayed RAW row keeps the original _SOURCE_FILE and _SOURCE_FILE_ROW_NUMBER, gets
+-- _LOAD_BATCH_ID = 'replay-<uuid>' (so its RAW row identity is new) and
+-- _REPLAY_OF_QUARANTINE_ID. The original quarantine record stays, with RESOLUTION = 'REPLAYED'.
+-- If the corrected line fails again, CDC writes a new quarantine record for the replay row.
 --
--- Not replayable: PAYLOAD_CONFLICT (replaying cannot change the outcome; resolve with
--- snowflake/operations/resolve_quarantine.sql). Repaired source data should be re-delivered as
--- a new file instead of edited here, so RAW stays a faithful record of deliveries.
+-- Idempotency and concurrency: the run takes the per-source CDC lock (serialised with CDC and
+-- SP_RETRACT_EVENT), claims the unapplied corrections by stamping REPLAY_BATCH_ID, and only
+-- replays records that are still unresolved, all in one transaction. Corrections whose record
+-- is no longer unresolved are consumed without effect (REPLAY_BATCH_ID = 'SKIPPED_NOT_PENDING').
+-- Dismissal without replay is snowflake/operations/resolve_quarantine.sql.
 USE ROLE SRP_<% env %>_OWNER;
 USE DATABASE SRP_<% env %>;
 
+-- Signature before the corrections table existed; dropped so that no caller keeps using it.
+DROP PROCEDURE IF EXISTS OPS.SP_REPLAY_QUARANTINE(VARCHAR, VARCHAR, TIMESTAMP_TZ, TIMESTAMP_TZ, BOOLEAN);
+
 CREATE OR REPLACE PROCEDURE OPS.SP_REPLAY_QUARANTINE(
     SOURCE_NAME VARCHAR,
-    ERROR_CODE_FILTER VARCHAR,
-    QUARANTINED_FROM TIMESTAMP_TZ,
-    QUARANTINED_TO TIMESTAMP_TZ,
     DRY_RUN BOOLEAN DEFAULT TRUE
 )
 RETURNS VARIANT
 LANGUAGE SQL
 EXECUTE AS OWNER
-COMMENT = 'Re-inserts unresolved quarantined lines into RAW (DRY_RUN defaults to TRUE).'
+COMMENT = 'Appends submitted corrections to RAW as replay-<uuid> and resolves the records (DRY_RUN defaults to TRUE).'
 AS
 $$
 DECLARE
     src VARCHAR;
-    error_code_u VARCHAR;
+    load_source VARCHAR;
     raw_table VARCHAR;
     quarantine_table VARCHAR;
+    lock_table VARCHAR;
     replay_batch_id VARCHAR;
-    resolution_tag VARCHAR;
-    replay_started_at TIMESTAMP_TZ;
-    candidates NUMBER DEFAULT 0;
+    started_at TIMESTAMP_TZ;
+    claimed NUMBER DEFAULT 0;
+    pending NUMBER DEFAULT 0;
+    ambiguous NUMBER DEFAULT 0;
     replayed NUMBER DEFAULT 0;
-    count_sql VARCHAR;
-    mark_sql VARCHAR;
-    insert_sql VARCHAR;
-    unknown_source EXCEPTION (-20121, 'SP_REPLAY_QUARANTINE: SOURCE_NAME must be billing or usage.');
-    invalid_filter EXCEPTION (
-        -20122, 'SP_REPLAY_QUARANTINE: ERROR_CODE_FILTER must be INVALID_JSON or CONTRACT_VIOLATION; set both bounds.'
+    unknown_source EXCEPTION (-20121, 'SP_REPLAY_QUARANTINE: SOURCE_NAME must be billing_events or product_usage_events.');
+    ambiguous_corrections EXCEPTION (
+        -20122, 'SP_REPLAY_QUARANTINE: several corrections target one QUARANTINE_ID or one source file row; keep one.'
     );
 BEGIN
-    src := LOWER(TRIM(SOURCE_NAME));
-    error_code_u := UPPER(TRIM(ERROR_CODE_FILTER));
-    CASE (src)
-        WHEN 'billing' THEN
-            raw_table := 'RAW.BILLING_EVENTS';
-            quarantine_table := 'QUARANTINE.BILLING_EVENTS_REJECTED';
-        WHEN 'usage' THEN
-            raw_table := 'RAW.PRODUCT_USAGE_EVENTS';
-            quarantine_table := 'QUARANTINE.PRODUCT_USAGE_EVENTS_REJECTED';
-        ELSE
-            RAISE unknown_source;
-    END CASE;
-    IF (error_code_u IS NULL OR error_code_u NOT IN ('INVALID_JSON', 'CONTRACT_VIOLATION')
-        OR QUARANTINED_FROM IS NULL OR QUARANTINED_TO IS NULL) THEN
-        RAISE invalid_filter;
+    src := CASE LOWER(TRIM(SOURCE_NAME))
+        WHEN 'billing' THEN 'billing_events'
+        WHEN 'billing_events' THEN 'billing_events'
+        WHEN 'usage' THEN 'product_usage_events'
+        WHEN 'product' THEN 'product_usage_events'
+        WHEN 'product_usage_events' THEN 'product_usage_events'
+    END;
+    IF (src IS NULL) THEN
+        RAISE unknown_source;
     END IF;
-
-    count_sql := 'SELECT COUNT(*) FROM ' || quarantine_table
-        || ' WHERE RESOLVED_AT IS NULL AND ERROR_CODE = ? AND QUARANTINED_AT >= ? AND QUARANTINED_AT < ?';
-    EXECUTE IMMEDIATE :count_sql USING (error_code_u, QUARANTINED_FROM, QUARANTINED_TO);
-    SELECT $1 INTO :candidates FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
-
-    -- A NULL DRY_RUN is treated as a dry run: replay only on an explicit FALSE.
-    IF (COALESCE(DRY_RUN, TRUE) OR candidates = 0) THEN
-        RETURN OBJECT_CONSTRUCT('dry_run', COALESCE(DRY_RUN, TRUE), 'source', src, 'error_code', error_code_u,
-            'candidates', candidates);
-    END IF;
-
-    replay_batch_id := 'REPLAY-' || UUID_STRING();
-    resolution_tag := 'REPLAYED:' || replay_batch_id;
-    replay_started_at := CURRENT_TIMESTAMP();
+    load_source := IFF(src = 'billing_events', 'billing', 'usage');
+    raw_table := 'RAW.' || UPPER(src);
+    quarantine_table := 'QUARANTINE.' || UPPER(src) || '_REJECTED';
+    lock_table := 'OPS.CDC_LOCK_' || UPPER(src);
+    replay_batch_id := 'replay-' || UUID_STRING();
 
     BEGIN TRANSACTION;
 
-    mark_sql := 'UPDATE ' || quarantine_table
-        || ' SET RESOLVED_AT = CURRENT_TIMESTAMP(), RESOLUTION = ?'
-        || ' WHERE RESOLVED_AT IS NULL AND ERROR_CODE = ? AND QUARANTINED_AT >= ? AND QUARANTINED_AT < ?';
-    EXECUTE IMMEDIATE :mark_sql USING (resolution_tag, error_code_u, QUARANTINED_FROM, QUARANTINED_TO);
+    UPDATE IDENTIFIER(:lock_table)
+    SET LAST_LOCKED_AT = CURRENT_TIMESTAMP(), LAST_CDC_BATCH_ID = :replay_batch_id;
+    started_at := CURRENT_TIMESTAMP();
 
-    insert_sql := 'INSERT INTO ' || raw_table
-        || ' (RAW_LINE, _SOURCE_FILE, _SOURCE_FILE_ROW_NUMBER, _SOURCE_FILE_CONTENT_KEY,'
-        || ' _SOURCE_FILE_LAST_MODIFIED, _LOAD_BATCH_ID, _INGESTED_AT)'
-        || ' SELECT RAW_LINE, _SOURCE_FILE, _SOURCE_FILE_ROW_NUMBER, NULL, NULL, ?, CURRENT_TIMESTAMP()'
-        || ' FROM ' || quarantine_table || ' WHERE RESOLUTION = ?';
-    EXECUTE IMMEDIATE :insert_sql USING (replay_batch_id, resolution_tag);
-    SELECT $1 INTO :replayed FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+    -- Claim: later statements of this transaction work on exactly these corrections, even if
+    -- an operator submits more while the run is in progress.
+    UPDATE OPS.QUARANTINE_CORRECTIONS
+    SET REPLAY_BATCH_ID = :replay_batch_id
+    WHERE SOURCE = :src AND APPLIED_AT IS NULL AND REPLAY_BATCH_ID IS NULL;
+    claimed := SQLROWCOUNT;
 
-    INSERT INTO OPS.INGESTION_BATCHES (
-        BATCH_ID, SOURCE, STARTED_AT, FINISHED_AT, STATUS, FILES_SEEN, FILES_LOADED,
-        FILES_SKIPPED, FILES_FAILED, ROWS_LOADED
-    )
-    VALUES (
-        :replay_batch_id, :src, :replay_started_at, CURRENT_TIMESTAMP(), 'SUCCEEDED', 0, 0, 0, 0,
-        :replayed
+    -- Two corrections for one record, or for two records of the same source file row (the same
+    -- file loaded twice), would produce two RAW rows with one identity.
+    SELECT COUNT(*)
+    INTO :ambiguous
+    FROM (
+        SELECT q._SOURCE_FILE, q._SOURCE_FILE_ROW_NUMBER
+        FROM OPS.QUARANTINE_CORRECTIONS AS c
+        INNER JOIN IDENTIFIER(:quarantine_table) AS q
+            ON c.QUARANTINE_ID = q.QUARANTINE_ID
+        WHERE c.REPLAY_BATCH_ID = :replay_batch_id AND q.RESOLVED_AT IS NULL
+        GROUP BY q._SOURCE_FILE, q._SOURCE_FILE_ROW_NUMBER
+        HAVING COUNT(*) > 1
     );
+    IF (ambiguous > 0) THEN
+        RAISE ambiguous_corrections;
+    END IF;
+
+    SELECT COUNT(*)
+    INTO :pending
+    FROM OPS.QUARANTINE_CORRECTIONS AS c
+    INNER JOIN IDENTIFIER(:quarantine_table) AS q
+        ON c.QUARANTINE_ID = q.QUARANTINE_ID
+    WHERE c.REPLAY_BATCH_ID = :replay_batch_id AND q.RESOLVED_AT IS NULL;
+
+    IF (DRY_RUN) THEN
+        ROLLBACK;
+        RETURN OBJECT_CONSTRUCT(
+            'dry_run', TRUE, 'source', src, 'corrections_submitted', claimed,
+            'would_replay', pending, 'not_pending', claimed - pending
+        );
+    END IF;
+
+    UPDATE OPS.QUARANTINE_CORRECTIONS AS c
+    SET APPLIED_AT = :started_at, REPLAY_BATCH_ID = 'SKIPPED_NOT_PENDING'
+    WHERE
+        c.REPLAY_BATCH_ID = :replay_batch_id
+        AND NOT EXISTS (
+            SELECT 1
+            FROM IDENTIFIER(:quarantine_table) AS q
+            WHERE q.QUARANTINE_ID = c.QUARANTINE_ID AND q.RESOLVED_AT IS NULL
+        );
+
+    INSERT INTO IDENTIFIER(:raw_table) (
+        RAW_LINE, _SOURCE_FILE, _SOURCE_FILE_ROW_NUMBER, _SOURCE_FILE_CONTENT_KEY,
+        _SOURCE_FILE_LAST_MODIFIED, _LOAD_BATCH_ID, _INGESTED_AT, _REPLAY_OF_QUARANTINE_ID
+    )
+    SELECT
+        c.CORRECTED_LINE,
+        q._SOURCE_FILE,
+        q._SOURCE_FILE_ROW_NUMBER,
+        NULL,
+        NULL,
+        :replay_batch_id,
+        :started_at,
+        q.QUARANTINE_ID
+    FROM OPS.QUARANTINE_CORRECTIONS AS c
+    INNER JOIN IDENTIFIER(:quarantine_table) AS q
+        ON c.QUARANTINE_ID = q.QUARANTINE_ID
+    WHERE c.REPLAY_BATCH_ID = :replay_batch_id AND q.RESOLVED_AT IS NULL;
+    replayed := SQLROWCOUNT;
+
+    UPDATE IDENTIFIER(:quarantine_table) AS q
+    SET RESOLVED_AT = :started_at, RESOLUTION = 'REPLAYED'
+    WHERE
+        q.RESOLVED_AT IS NULL
+        AND q.QUARANTINE_ID IN (
+            SELECT c.QUARANTINE_ID
+            FROM OPS.QUARANTINE_CORRECTIONS AS c
+            WHERE c.REPLAY_BATCH_ID = :replay_batch_id
+        );
+
+    UPDATE OPS.QUARANTINE_CORRECTIONS
+    SET APPLIED_AT = :started_at
+    WHERE REPLAY_BATCH_ID = :replay_batch_id;
+
+    IF (replayed > 0) THEN
+        INSERT INTO OPS.INGESTION_BATCHES (
+            BATCH_ID, SOURCE, STARTED_AT, FINISHED_AT, STATUS, FILES_SEEN, FILES_LOADED,
+            FILES_SKIPPED, FILES_FAILED, ROWS_LOADED
+        )
+        VALUES (
+            :replay_batch_id, :load_source, :started_at, CURRENT_TIMESTAMP(), 'SUCCEEDED', 0, 0, 0, 0, :replayed
+        );
+    END IF;
 
     COMMIT;
 
-    RETURN OBJECT_CONSTRUCT('dry_run', FALSE, 'source', src, 'error_code', error_code_u,
-        'replay_batch_id', replay_batch_id, 'rows_replayed', replayed);
+    RETURN OBJECT_CONSTRUCT(
+        'dry_run', FALSE, 'source', src, 'replay_batch_id', IFF(replayed > 0, replay_batch_id, NULL),
+        'replayed', replayed, 'not_pending', claimed - replayed,
+        'next_step', 'run the CDC task (or wait for it) to move the replayed rows'
+    );
 EXCEPTION
     WHEN OTHER THEN
         ROLLBACK;

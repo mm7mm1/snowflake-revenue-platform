@@ -1,10 +1,14 @@
 # Copy to terraform.tfvars (git-ignored) and replace the placeholders.
-# No secrets belong here: the Terraform private key is read from SNOWFLAKE_PRIVATE_KEY.
+# No secrets belong here: both Snowflake providers authenticate a person interactively.
 
 gcp_project_id              = "example-project-id"
 gcp_region                  = "europe-west4"
 snowflake_organization_name = "EXAMPLEORG"
 snowflake_account_name      = "EXAMPLEACCOUNT"
+
+# Named administrator granted SRP_PROVISIONER in bootstrap.sql (SSO in the browser by default;
+# set snowflake_provisioner_authenticator = "USERNAMEPASSWORDMFA" for password + MFA).
+snowflake_provisioner_user = "EXAMPLE_PLATFORM_ADMIN"
 
 # Administrator who authenticates interactively for the resource monitor only.
 snowflake_account_admin_user = "EXAMPLE_ADMIN"
@@ -18,7 +22,9 @@ landing_bucket_force_destroy   = false
 
 # Optional: GitHub Actions workload identity federation.
 # ci_oidc_subject  = "repo:example-org/snowflake-revenue-platform:environment:snowflake-test"
-# ci_granted_roles = ["TRANSFORMER", "OWNER"]  # OWNER runs snowflake/migrations in deploy-snowflake
+# OWNER runs snowflake/migrations in deploy-snowflake; grant it only in TEST, where the GitHub
+# environment requires approval. In DEV keep the default ["TRANSFORMER"].
+# ci_granted_roles = ["TRANSFORMER", "OWNER"]
 
 # Second apply, after the snowflake/ SQL has run:
 # notification_service_account = "<GCP_PUBSUB_SERVICE_ACCOUNT from DESC NOTIFICATION INTEGRATION>"

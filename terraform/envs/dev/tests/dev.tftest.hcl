@@ -14,6 +14,7 @@ variables {
   snowflake_organization_name  = "EXAMPLEORG"
   snowflake_account_name       = "EXAMPLEACCOUNT"
   snowflake_account_admin_user = "EXAMPLE_ADMIN"
+  snowflake_provisioner_user   = "EXAMPLE_PLATFORM_ADMIN"
 }
 
 run "dev_root_wires_modules_with_dev_settings" {
@@ -44,4 +45,24 @@ run "admin_user_is_required_for_the_resource_monitor" {
   }
 
   expect_failures = [var.snowflake_account_admin_user]
+}
+
+run "provisioner_must_authenticate_interactively" {
+  command = plan
+
+  variables {
+    snowflake_provisioner_authenticator = "SNOWFLAKE_JWT"
+  }
+
+  expect_failures = [var.snowflake_provisioner_authenticator]
+}
+
+run "ci_subject_must_name_a_github_environment" {
+  command = plan
+
+  variables {
+    ci_oidc_subject = "repo:example-org/snowflake-revenue-platform:ref:refs/heads/main"
+  }
+
+  expect_failures = [var.ci_oidc_subject]
 }

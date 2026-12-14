@@ -206,9 +206,12 @@ DECLARE
             COLUMN3 AS sql_text
         FROM VALUES
             ('ingest_reads_raw', 'ALLOWED', 'SELECT COUNT(*) FROM SRP_<% env %>.RAW.BILLING_EVENTS'),
-            ('ingest_writes_raw', 'ALLOWED', 'INSERT INTO SRP_<% env %>.RAW.FX_RATES (RATE_DATE) SELECT RATE_DATE FROM SRP_<% env %>.RAW.FX_RATES WHERE FALSE'),
-            ('ingest_writes_clean', 'ALLOWED', 'DELETE FROM SRP_<% env %>.CLEAN.BILLING_EVENTS WHERE FALSE'),
-            ('ingest_writes_quarantine', 'ALLOWED', 'UPDATE SRP_<% env %>.QUARANTINE.BILLING_EVENTS_REJECTED SET RESOLUTION = RESOLUTION WHERE FALSE'),
+            ('ingest_inserts_raw', 'DENIED', 'INSERT INTO SRP_<% env %>.RAW.FX_RATES (RATE_DATE) SELECT RATE_DATE FROM SRP_<% env %>.RAW.FX_RATES WHERE FALSE'),
+            ('ingest_deletes_clean', 'DENIED', 'DELETE FROM SRP_<% env %>.CLEAN.BILLING_EVENTS WHERE FALSE'),
+            ('ingest_updates_quarantine', 'DENIED', 'UPDATE SRP_<% env %>.QUARANTINE.BILLING_EVENTS_REJECTED SET RESOLUTION = RESOLUTION WHERE FALSE'),
+            ('ingest_deletes_ops_audit', 'DENIED', 'DELETE FROM SRP_<% env %>.OPS.INGESTION_BATCHES WHERE FALSE'),
+            ('ingest_reads_landing_stage', 'DENIED', 'SELECT t.$1 FROM @SRP_<% env %>.RAW.LANDING_STAGE (FILE_FORMAT => ''SRP_<% env %>.RAW.FF_JSONL_AS_TEXT'', PATTERN => ''^$'') AS t'),
+            ('ingest_describes_load_procedure', 'ALLOWED', 'DESCRIBE PROCEDURE SRP_<% env %>.OPS.SP_LOAD_SOURCE(VARCHAR, DATE, DATE, BOOLEAN)'),
             ('ingest_reads_stream', 'ALLOWED', 'SELECT COUNT(*) FROM SRP_<% env %>.OPS.STRM_RAW_BILLING_EVENTS WHERE FALSE'),
             ('ingest_reads_marts', 'DENIED', 'SELECT COUNT(*) FROM SRP_<% env %>.MARTS.SRP_PERMISSION_PROBE'),
             ('ingest_reads_core', 'DENIED', 'SELECT COUNT(*) FROM SRP_<% env %>.CORE.SRP_PERMISSION_PROBE'),

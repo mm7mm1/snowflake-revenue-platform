@@ -4,6 +4,9 @@ dialect = snowflake
 # sample values below so that the rendered SQL can be parsed and linted offline.
 templater = placeholder
 max_line_length = 120
+# The load and CDC procedures exceed the default 20000-byte skip limit; skipping would hide
+# parse errors in the statements around their bodies.
+large_file_skip_byte_limit = 100000
 # Excluded rules and why:
 # - AM04 (ambiguous column count): RESULT_SCAN, SHOW output and INFORMATION_SCHEMA table
 #   functions are read with SELECT * on purpose in operational queries.
@@ -45,7 +48,8 @@ to_date = 2025-01-07
 force = FALSE
 error_code = CONTRACT_VIOLATION
 dry_run = TRUE
-resolution = KEPT_ORIGINAL
+event_id = evt_example_0001
+reason = example retraction reason
 lab_id = 20261214T120000Z
 run_id = bench001
 bench_customers = 30000

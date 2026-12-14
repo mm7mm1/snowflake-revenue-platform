@@ -20,5 +20,6 @@ the original text, file name and row number.
 - RAW never loses a record; every RAW line is accounted for as clean, duplicate or
   quarantined (tested by a dbt singular test).
 - VARIANT appears from CLEAN onwards; RAW is cheap text storage and the replay source.
-- File-level corruption (for example invalid encoding) still fails the file, which
-  `ON_ERROR = SKIP_FILE` isolates and audits.
+- File-level corruption (for example invalid encoding) still fails the file; the load
+  procedure isolates it with a per-file COPY after the chunk COPY aborts, and audits it as
+  `LOAD_FAILED` (amended 2026-12-15, previously `ON_ERROR = SKIP_FILE`).

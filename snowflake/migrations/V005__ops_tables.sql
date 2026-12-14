@@ -34,7 +34,7 @@ COMMENT = 'One row per file per batch. Skipped files are logged once per new obj
 
 CREATE TABLE IF NOT EXISTS OPS.CDC_RUNS (
     CDC_BATCH_ID VARCHAR NOT NULL,
-    SOURCE VARCHAR NOT NULL COMMENT 'billing | usage',
+    SOURCE VARCHAR NOT NULL COMMENT 'billing_events | product_usage_events (the dbt models filter on these).',
     STARTED_AT TIMESTAMP_TZ NOT NULL,
     FINISHED_AT TIMESTAMP_TZ,
     ROWS_READ NUMBER(38, 0),
@@ -91,24 +91,91 @@ CREATE TABLE IF NOT EXISTS OPS.TASK_GRAPH_RUNS (
 )
 COMMENT = 'Written by the finalizer task of each graph; the alerting signal for scheduled pipelines.';
 
--- Row-level mutex per CDC source. The first statement of every CDC transaction updates the
--- row, which blocks a concurrent run until commit. This keeps _CDC_PROCESSED_AT monotonic
--- even if someone calls the procedure by hand while the task runs.
-CREATE TABLE IF NOT EXISTS OPS.CDC_LOCKS (
-    SOURCE VARCHAR NOT NULL,
+-- CDC mutex: one single-row table per source. UPDATE, DELETE and MERGE on a standard table
+-- block each other per table (row-level locking exists only for hybrid tables), so a shared
+-- lock table would make usage CDC wait for a long billing transaction. The first statement of
+-- every CDC (or retraction) transaction updates the row, which serialises writers of that
+-- source until COMMIT and keeps _CDC_PROCESSED_AT monotonic even for manual calls.
+-- https://docs.snowflake.com/en/sql-reference/transactions#resource-locking
+CREATE TABLE IF NOT EXISTS OPS.CDC_LOCK_BILLING_EVENTS (
     LAST_LOCKED_AT TIMESTAMP_TZ,
-    LAST_CDC_BATCH_ID VARCHAR,
-    CONSTRAINT PK_CDC_LOCKS PRIMARY KEY (SOURCE) NOT ENFORCED
+    LAST_CDC_BATCH_ID VARCHAR
 )
-COMMENT = 'One row per CDC source; serialises CDC transactions.';
+COMMENT = 'Single row; serialises CDC and retraction transactions for billing.';
 
-MERGE INTO OPS.CDC_LOCKS AS tgt
-USING (
-    SELECT COLUMN1 AS source_name
-    FROM VALUES ('billing'), ('usage')
-) AS src
-    ON tgt.SOURCE = src.source_name
-WHEN NOT MATCHED THEN INSERT (SOURCE) VALUES (src.source_name);
+CREATE TABLE IF NOT EXISTS OPS.CDC_LOCK_PRODUCT_USAGE_EVENTS (
+    LAST_LOCKED_AT TIMESTAMP_TZ,
+    LAST_CDC_BATCH_ID VARCHAR
+)
+COMMENT = 'Single row; serialises CDC and retraction transactions for usage.';
+
+INSERT INTO OPS.CDC_LOCK_BILLING_EVENTS (LAST_LOCKED_AT, LAST_CDC_BATCH_ID)
+SELECT
+    NULL AS last_locked_at,
+    NULL AS last_cdc_batch_id
+WHERE NOT EXISTS (SELECT 1 FROM OPS.CDC_LOCK_BILLING_EVENTS);
+
+INSERT INTO OPS.CDC_LOCK_PRODUCT_USAGE_EVENTS (LAST_LOCKED_AT, LAST_CDC_BATCH_ID)
+SELECT
+    NULL AS last_locked_at,
+    NULL AS last_cdc_batch_id
+WHERE NOT EXISTS (SELECT 1 FROM OPS.CDC_LOCK_PRODUCT_USAGE_EVENTS);
+
+-- The earlier shared lock table held only mutex rows (no history), so dropping it loses nothing.
+DROP TABLE IF EXISTS OPS.CDC_LOCKS;
+
+-- Managed schema evolution audit (spec 2.5 "reported by drift check"): one row per column that
+-- OPS.SP_LOAD_SOURCE added to a RAW table. Same columns as the local simulation's table, so the
+-- dbt drift model reads both.
+CREATE TABLE IF NOT EXISTS OPS.SCHEMA_EVOLUTION_LOG (
+    TABLE_NAME VARCHAR NOT NULL,
+    COLUMN_NAME VARCHAR NOT NULL,
+    COLUMN_TYPE VARCHAR NOT NULL,
+    SOURCE_FILE VARCHAR NOT NULL COMMENT 'First candidate file whose header contained the column.',
+    LOAD_BATCH_ID VARCHAR NOT NULL,
+    DETECTED_AT TIMESTAMP_TZ NOT NULL
+)
+COMMENT = 'Columns added to RAW tables by managed schema evolution in OPS.SP_LOAD_SOURCE.';
+
+-- Operator retractions (spec 3.2): events that passed the contract gate but must not be used.
+-- Written only by OPS.SP_RETRACT_EVENT; RETRACTED_AT comes from the serialised CDC clock so
+-- incremental models can use it as a watermark.
+CREATE TABLE IF NOT EXISTS OPS.EVENT_RETRACTIONS (
+    EVENT_ID VARCHAR NOT NULL,
+    SOURCE VARCHAR NOT NULL COMMENT 'billing_events | product_usage_events (the dbt models filter on these).',
+    OCCURRED_AT TIMESTAMP_TZ NOT NULL COMMENT 'Business time of the retracted event (dates to reprocess).',
+    RETRACTED_AT TIMESTAMP_TZ NOT NULL,
+    REASON VARCHAR NOT NULL,
+    RETRACTED_BY VARCHAR NOT NULL,
+    CONSTRAINT PK_EVENT_RETRACTIONS PRIMARY KEY (SOURCE, EVENT_ID) NOT ENFORCED
+)
+COMMENT = 'One row per retracted event; later copies of the event are quarantined as RETRACTED.';
+
+-- Corrected lines submitted by an operator for OPS.SP_REPLAY_QUARANTINE (spec 3.2 replay).
+-- Kept after use, so every replayed RAW line can be traced to who submitted which correction.
+CREATE TABLE IF NOT EXISTS OPS.QUARANTINE_CORRECTIONS (
+    SOURCE VARCHAR NOT NULL COMMENT 'billing_events | product_usage_events',
+    QUARANTINE_ID VARCHAR NOT NULL,
+    CORRECTED_LINE VARCHAR NOT NULL COMMENT 'Full replacement NDJSON line.',
+    SUBMITTED_AT TIMESTAMP_TZ NOT NULL DEFAULT CURRENT_TIMESTAMP(),
+    SUBMITTED_BY VARCHAR NOT NULL DEFAULT CURRENT_USER(),
+    APPLIED_AT TIMESTAMP_TZ,
+    REPLAY_BATCH_ID VARCHAR
+)
+COMMENT = 'Operator corrections consumed once by OPS.SP_REPLAY_QUARANTINE.';
+
+-- Files selected by one OPS.SP_LOAD_SOURCE run. A table instead of a session object because
+-- the procedure runs with owner's rights; rows are deleted when the run ends.
+CREATE TRANSIENT TABLE IF NOT EXISTS OPS.LOAD_CANDIDATE_FILES (
+    BATCH_ID VARCHAR NOT NULL,
+    FILE_NAME VARCHAR NOT NULL COMMENT 'Path relative to RAW.LANDING_STAGE.',
+    IS_LOADABLE BOOLEAN NOT NULL COMMENT 'FALSE: name has characters that cannot be put in a FILES list.',
+    CHUNK_NO NUMBER(38, 0) COMMENT 'COPY and INFER_SCHEMA FILES lists hold at most 1000 names.',
+    RETRY_SINGLE BOOLEAN NOT NULL COMMENT 'TRUE after the chunk COPY failed on a data error.',
+    SKIP_REASON VARCHAR COMMENT 'Why a file is not loadable; becomes FILE_LOAD_AUDIT.FIRST_ERROR.'
+)
+DATA_RETENTION_TIME_IN_DAYS = 1
+COMMENT = 'Working set of OPS.SP_LOAD_SOURCE; empty between runs.';
 
 -- Stream consumption buffers. Transient (no Fail-safe; contents are empty after every
 -- commit). Retention is pinned to 1 day so that a database clone AT a timestamp does not
@@ -146,3 +213,8 @@ CREATE TRANSIENT TABLE IF NOT EXISTS OPS.CDC_BUFFER_PRODUCT_USAGE_EVENTS (
 )
 DATA_RETENTION_TIME_IN_DAYS = 1
 COMMENT = 'Rows consumed from OPS.STRM_RAW_PRODUCT_USAGE_EVENTS by one CDC transaction.';
+
+-- CDC_OUTCOME (INSERT | DUPLICATE | QUARANTINE) is decided once, when the stream is read, so the
+-- audit counts each outcome independently instead of deriving duplicates as a remainder.
+ALTER TABLE OPS.CDC_BUFFER_BILLING_EVENTS ADD COLUMN IF NOT EXISTS CDC_OUTCOME VARCHAR;
+ALTER TABLE OPS.CDC_BUFFER_PRODUCT_USAGE_EVENTS ADD COLUMN IF NOT EXISTS CDC_OUTCOME VARCHAR;

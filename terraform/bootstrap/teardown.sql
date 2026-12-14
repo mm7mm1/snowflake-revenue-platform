@@ -8,9 +8,10 @@
 
 USE ROLE ACCOUNTADMIN;
 
--- 1. Nothing from the platform may remain. Every query below should return no rows,
--- apart from SRP_PROVISIONER and SRP_TERRAFORM_SVC themselves. Dropping a role that still
--- owns objects silently transfers them to the role running DROP ROLE, so check first.
+-- 1. Nothing from the platform may remain. Every query below should return no rows, apart
+-- from SRP_PROVISIONER itself (and SRP_TERRAFORM_SVC if an old bootstrap created it).
+-- Dropping a role that still owns objects silently transfers them to the role running
+-- DROP ROLE, so check first.
 SHOW DATABASES LIKE 'SRP%';
 SHOW WAREHOUSES LIKE 'SRP%';
 SHOW RESOURCE MONITORS LIKE 'SRP%';
@@ -18,7 +19,8 @@ SHOW INTEGRATIONS LIKE 'SRP%';
 SHOW ROLES LIKE 'SRP%';
 SHOW USERS LIKE 'SRP%';
 
--- 2. Remove the account privileges, then the user and the role.
+-- 2. Remove the account privileges, then the role (DROP ROLE also removes its grants to the
+-- named administrators).
 REVOKE MANAGE GRANTS ON ACCOUNT FROM ROLE SRP_PROVISIONER;
 REVOKE CREATE INTEGRATION ON ACCOUNT FROM ROLE SRP_PROVISIONER;
 REVOKE CREATE USER ON ACCOUNT FROM ROLE SRP_PROVISIONER;
@@ -28,6 +30,7 @@ REVOKE CREATE DATABASE ON ACCOUNT FROM ROLE SRP_PROVISIONER;
 
 USE ROLE USERADMIN;
 
+-- Only exists if an earlier bootstrap version created the key-pair Terraform user.
 DROP USER IF EXISTS SRP_TERRAFORM_SVC;
 DROP ROLE IF EXISTS SRP_PROVISIONER;
 
@@ -36,4 +39,6 @@ DROP ROLE IF EXISTS SRP_PROVISIONER;
 -- USE ROLE ACCOUNTADMIN;
 -- ALTER ACCOUNT UNSET RESOURCE_MONITOR;
 -- DROP RESOURCE MONITOR IF EXISTS SRP_ACCOUNT_RM;
--- DROP NETWORK POLICY IF EXISTS SRP_TERRAFORM_NP;  -- after unsetting it from the user
+-- After ALTER USER ... UNSET NETWORK_POLICY / UNSET AUTHENTICATION POLICY on the admins:
+-- DROP NETWORK POLICY IF EXISTS SRP_ADMIN_NP;
+-- DROP AUTHENTICATION POLICY IF EXISTS <admin_db>.<admin_schema>.SRP_ADMIN_AUTH;

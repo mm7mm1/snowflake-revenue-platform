@@ -58,7 +58,7 @@ Object privileges are granted per schema both `ON ALL` (existing objects) and `O
 
 | Database role | Schemas | Schema privileges | Object privileges |
 |---|---|---|---|
-| `RAW_RW` | RAW, CLEAN, QUARANTINE, OPS | USAGE; CREATE TABLE, STREAM, TASK, PIPE, PROCEDURE | tables: SELECT, INSERT, UPDATE, DELETE, TRUNCATE; views, streams: SELECT; procedures: USAGE; tasks, pipes: MONITOR, OPERATE; RAW stages and file formats: USAGE |
+| `RAW_RW` | RAW, CLEAN, QUARANTINE, OPS | USAGE; CREATE TASK in OPS only | tables, views: SELECT; OPS streams: SELECT; OPS procedures: USAGE; OPS tasks, RAW pipes: MONITOR, OPERATE. No INSERT, UPDATE, DELETE, TRUNCATE, stage or file format privileges |
 | `RAW_R` | RAW, CLEAN, QUARANTINE, OPS | USAGE | tables, views: SELECT; tasks, pipes: MONITOR |
 | `ANALYTICS_RW` | STAGING, INTERMEDIATE, CORE, MARTS, MONITORING | USAGE; CREATE TABLE, VIEW, DYNAMIC TABLE | tables: SELECT + DML; views: SELECT; dynamic tables: SELECT, MONITOR, OPERATE |
 | `ANALYTICS_R` | STAGING, INTERMEDIATE, CORE, MARTS, MONITORING | USAGE | tables, views, dynamic tables: SELECT |
@@ -74,15 +74,31 @@ Effective access per functional role (R = read, RW = read/write/create, - = none
 | Functional role | RAW / CLEAN / QUARANTINE / OPS | STAGING / INTERMEDIATE | CORE / MARTS | SECURITY | Warehouses | Account privileges |
 |---|---|---|---|---|---|---|
 | `OWNER` | owner | owner | owner | owner | owner of all three | - |
-| `INGEST` | RW | - | - | - | INGEST_WH: USAGE | EXECUTE TASK |
+| `INGEST` | R + run tasks and load/CDC procedures (writes only through owner's rights procedures) | - | - | - | INGEST_WH: USAGE | EXECUTE TASK |
 | `TRANSFORMER` | R | RW | RW | - | TRANSFORM_WH: USAGE | - |
-| `ENGINEER` | R (dev: RW via INGEST) | R | R | - | ANALYTICS_WH: USAGE, MONITOR; others: MONITOR | - |
+| `ENGINEER` | R (dev: also run tasks and procedures via INGEST) | R | R | - | ANALYTICS_WH: USAGE, MONITOR; others: MONITOR | - |
 | `ANALYST` | - | - | R | - | ANALYTICS_WH: USAGE | - |
 | `PII_READER` | - | - | - | - | - | - (referenced by masking policies) |
-| `SRP_SECURITY_ADMIN` (optional) | - | - | - | USAGE, CREATE TABLE (+ policies on Enterprise) | - | APPLY MASKING / ROW ACCESS POLICY (Enterprise) |
+| `SRP_SECURITY_ADMIN` (optional) | - | - | - | USAGE, CREATE TABLE (+ policies on Enterprise) | - | APPLY MASKING / ROW ACCESS POLICY (Enterprise, optional bootstrap block) |
 
 Engineers in dev inherit `INGEST` (`engineer_can_operate_ingestion = true`) so they can run
-and repair pipelines; in test they are read-only. `SECURITY` has no future grants because no
+tasks and call the load, CDC and replay procedures; in test they are read-only. Direct repairs
+of RAW, CLEAN or QUARANTINE (truncate and reprocess, manual fixes) need `SRP_<ENV>_OWNER`, so
+they are deliberate and visible in the query history as that role.
+
+`INGEST` writes nothing directly: the tasks it owns call owner's rights procedures, which run
+as `SRP_<ENV>_OWNER`. A leaked `INGEST` session can trigger loads and CDC (idempotent) but cannot
+insert, delete or truncate in the ingestion layer, read the stage, or consume a stream
+(consumption needs DML). `SELECT` on the OPS streams is kept on the assumption that the task
+owner needs it for `SYSTEM$STREAM_HAS_DATA` in the triggered usage task; Snowflake does not
+document the privilege. Terraform tests and `snowflake/tests/permission_tests.sql`
+(`ingest_inserts_raw`, `ingest_deletes_clean`, ... expected `DENIED`) assert this.
+
+Policy grants: `SECURITY` is a managed access schema owned by `SRP_<ENV>_OWNER`, so only that
+role (or a `MANAGE GRANTS` role) can grant privileges on the policies in it, even though
+`SRP_SECURITY_ADMIN` owns them. `snowflake/security/01` and `02` therefore issue `GRANT APPLY
+ON ... POLICY ... TO ROLE SRP_<ENV>_TRANSFORMER` as `SRP_<ENV>_OWNER`
+([managed access](https://docs.snowflake.com/en/user-guide/security-access-control-configure#creating-managed-access-schemas)). `SECURITY` has no future grants because no
 functional role reads it; policies evaluate with their owner's rights.
 
 ## Ownership model
@@ -113,16 +129,22 @@ later by SQL or dbt is covered without further grants. The matching `ON ALL` gra
 objects that exist when a grant is (re)created; they run once and do not track later objects,
 which is the job of the future grants.
 
-## Least privilege rationale
+## Privilege rationale
 
-- **Provisioner** (`bootstrap.sql`): `CREATE DATABASE`, `CREATE WAREHOUSE`, `CREATE ROLE`,
-  `CREATE USER`, `CREATE INTEGRATION`, and `MANAGE GRANTS`. `MANAGE GRANTS` is needed because
-  grants in managed access schemas owned by `SRP_<ENV>_OWNER` (including future grants) and
-  the account privilege `EXECUTE TASK` can only be granted by the schema owner or a
+- **Provisioner is a privileged administrator role, not a least-privilege one.**
+  `bootstrap.sql` grants `SRP_PROVISIONER` `CREATE DATABASE`, `CREATE WAREHOUSE`,
+  `CREATE ROLE`, `CREATE USER`, `CREATE INTEGRATION` and `MANAGE GRANTS`. `MANAGE GRANTS` is
+  needed because grants in managed access schemas owned by `SRP_<ENV>_OWNER` (including future
+  grants) and the account privilege `EXECUTE TASK` can only be granted by the schema owner or a
   `MANAGE GRANTS` role, and because the provider hands ownership back to the provisioner on
-  destroy. Since that makes the role as strong as `SECURITYADMIN` for grants, it is granted to
-  `SECURITYADMIN`, not `SYSADMIN`: under `SYSADMIN` every `SYSADMIN` user would gain
-  `MANAGE GRANTS`.
+  destroy. With `MANAGE GRANTS` the role can grant any privilege on any object in the account,
+  including to itself, so it is as strong as `SECURITYADMIN` for access control. Consequences:
+  it rolls up to `SECURITYADMIN`, not `SYSADMIN` (under `SYSADMIN` every `SYSADMIN` user would
+  gain `MANAGE GRANTS`); it is granted only to named administrators (`TYPE = PERSON`) who run
+  Terraform interactively with SSO (`EXTERNALBROWSER`) or password + MFA
+  (`USERNAMEPASSWORDMFA`), enforced by a variable validation; there is no Terraform service
+  user and no stored key, and Terraform for Snowflake does not run in CI. `bootstrap.sql`
+  recommends a network policy and an authentication policy for these administrators.
 - **ACCOUNTADMIN** is used only by the bootstrap and by a separate provider alias for the
   resource monitors, which Snowflake restricts to `ACCOUNTADMIN` (create and warehouse
   assignment). That alias authenticates an administrator interactively (SSO or password +
@@ -148,11 +170,17 @@ which is the job of the future grants.
 
 | Principal | Method | Notes |
 |---|---|---|
-| `SRP_TERRAFORM_SVC` | key pair (JWT) | `TYPE = SERVICE`; private key only in `SNOWFLAKE_PRIVATE_KEY` (environment), never in files or state. |
+| Terraform (default provider) | `EXTERNALBROWSER` or `USERNAMEPASSWORDMFA` | A named administrator holding `SRP_PROVISIONER` (`snowflake_provisioner_user`); validated in `terraform/envs/*/variables.tf`. No service user, no key. |
 | `SRP_<ENV>_TRANSFORM_SVC` | key pair | dbt; second key slot `rsa_public_key_2` for rotation without downtime (add key 2, switch clients, remove key 1). |
-| `SRP_<ENV>_CI_SVC` (optional) | workload identity federation, `TYPE = OIDC` | Issuer `https://token.actions.githubusercontent.com`, subject `repo:<owner>/<repo>:environment:<env>`; the workflow needs `id-token: write`. No Snowflake secret is stored in GitHub. Snowflake recommends this over key pairs for CI. |
+| `SRP_<ENV>_CI_SVC` (optional) | workload identity federation, `TYPE = OIDC` | Issuer `https://token.actions.githubusercontent.com`, subject `repo:<owner>/<repo>:environment:<env>` (a Terraform validation rejects branch, pull request and wildcard subjects, so only the approval-gated GitHub environment can assume the user); the workflow needs `id-token: write`. No Snowflake secret is stored in GitHub. Each Snowflake step mints a fresh token (`scripts/oidc_token.sh`), see [snowflake-deployment.md](snowflake-deployment.md). |
 | Humans | SSO, or password + MFA | Managed outside this project (SCIM or manual); Terraform only grants roles to existing users. |
-| Administrator (resource monitors) | `EXTERNALBROWSER` or `USERNAME_PASSWORD_MFA` | Enforced by a variable validation on the `account_admin` provider. |
+| Administrator (resource monitors) | `EXTERNALBROWSER` or `USERNAMEPASSWORDMFA` | Enforced by a variable validation on the `account_admin` provider (provider value names: [authenticator](https://registry.terraform.io/providers/snowflakedb/snowflake/latest/docs#authenticator)). |
+
+**CI user and `OWNER` (TEST only).** `deploy-snowflake` runs the migrations, which create
+objects as `SRP_TEST_OWNER`, so in TEST `ci_granted_roles = ["TRANSFORMER", "OWNER"]`. That gives
+the workflow full control of `SRP_TEST`, which is accepted only because the GitHub environment
+`snowflake-test` requires reviewers and allows `main` only, and TEST is disposable. DEV keeps
+the default `["TRANSFORMER"]`; DEV and PROD migrations are run by a person.
 
 - **Password deprecation:** Snowflake is removing single-factor passwords in phases. Phase 3
   (August-October 2026, scheduled per account) blocks passwords for `TYPE = SERVICE` users and
@@ -168,12 +196,15 @@ which is the job of the future grants.
 ## Network policy recommendation
 
 Attach a network policy to the service users (`service_user_network_policy` variable; Terraform
-only attaches an existing policy) and to `SRP_TERRAFORM_SVC` (commented block in
-`bootstrap.sql`). Restrict the Terraform and dbt users to the operator or runner egress
-ranges. GitHub-hosted runner ranges are broad and change; with OIDC the subject claim already
-binds the token to one repository environment, so the CI user can stay without a network
-policy or move to self-hosted runners with known egress. Creating network policies is left to
-the account administrator.
+only attaches an existing policy) and to the holders of `SRP_PROVISIONER` (commented block in
+`bootstrap.sql`, together with an authentication policy that allows only SSO or password with
+MFA enrolment). Restrict the administrators and the dbt user to operator or runner egress
+ranges. GitHub-hosted runner ranges are broad and change; with OIDC the subject claim binds the
+token to one repository environment, so the CI user can stay without a network policy or move
+to self-hosted runners with known egress. Creating network and authentication policies is left
+to the account administrator.
+[CREATE NETWORK POLICY](https://docs.snowflake.com/en/sql-reference/sql/create-network-policy),
+[CREATE AUTHENTICATION POLICY](https://docs.snowflake.com/en/sql-reference/sql/create-authentication-policy).
 
 ## Edition limitations
 
@@ -193,7 +224,8 @@ multi-cluster warehouses. Consequently:
 
 Offline only: `terraform validate` and `terraform test` with mocked providers assert managed
 access on every schema, analyst isolation from RAW and intermediate layers, the database role
-mapping, ownership transfers, the `EXECUTE TASK` scope, and that service users are
-`TYPE = SERVICE` key-pair or OIDC users. Whether Snowflake accepts every grant (for example
+mapping, ownership transfers, the `EXECUTE TASK` scope, that `RAW_RW` has no DML or
+`TRUNCATE`, the OIDC subject format, interactive provisioner authentication, and that service
+users are `TYPE = SERVICE` key-pair or OIDC users. Whether Snowflake accepts every grant (for example
 inherited schema ownership combined with `MANAGE GRANTS`) is unverified until applied to a
 real account.
