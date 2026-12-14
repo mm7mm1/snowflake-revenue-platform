@@ -82,7 +82,9 @@ sources:
     schema: quarantine
     tables:
       - name: billing_events_rejected
-        description: INVALID_JSON, CONTRACT_VIOLATION and PAYLOAD_CONFLICT billing lines.
+        description: >
+          INVALID_JSON, CONTRACT_VIOLATION, PAYLOAD_CONFLICT and RETRACTED billing lines, one
+          record per RAW row identity and error code (quarantine_id).
       - name: product_usage_events_rejected
         description: Rejected usage lines.
 
@@ -96,3 +98,8 @@ sources:
         description: One row per file per load batch.
       - name: cdc_runs
         description: One row per CDC batch.
+      - name: event_retractions
+        description: >
+          Operator retractions of CLEAN events (OPS.SP_RETRACT_EVENT / srp retract-event).
+          A change source of the daily facts: retracted_at is its own clock, occurred_at the
+          first day the retraction changes.

@@ -2,6 +2,8 @@
 
 Table and column names follow docs/specification.md section 3 in lower case. The only
 addition is `_raw_seq` on the two event RAW tables, which stands in for a stream offset.
+The local warehouse is disposable (`srp reset-local`), so there are no in-place migrations;
+a schema version check refuses a DuckDB file built by an older DDL.
 """
 
 from __future__ import annotations
@@ -10,6 +12,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import duckdb
+
+from srp.local.errors import PipelineError
 
 DEFAULT_DB_PATH = Path("data/local/warehouse.duckdb")
 
@@ -42,6 +46,8 @@ _EVENT_RAW_COLUMNS = """
     _source_file_last_modified TIMESTAMPTZ,
     _load_batch_id VARCHAR NOT NULL,
     _ingested_at TIMESTAMPTZ NOT NULL,
+    -- Set only on lines appended by a quarantine replay (lineage to the original record).
+    _replay_of_quarantine_id VARCHAR,
     -- Simulation only: Snowflake tracks consumption with an append-only stream offset.
     _raw_seq BIGINT NOT NULL
 """
@@ -53,7 +59,10 @@ _CSV_METADATA_DDL = """
     _load_batch_id VARCHAR NOT NULL
 """
 
+# quarantine_id = sha256(_load_batch_id|_source_file|_source_file_row_number|error_code) is
+# the idempotency key: reprocessing the same RAW row never duplicates its record.
 _QUARANTINE_COLUMNS = """
+    quarantine_id VARCHAR PRIMARY KEY,
     raw_line VARCHAR,
     error_code VARCHAR NOT NULL,
     error_detail VARCHAR,
@@ -93,6 +102,7 @@ DDL: tuple[str, ...] = (
         supersedes_event_id VARCHAR,
         payload JSON NOT NULL,
         payload_hash VARCHAR NOT NULL,
+        _load_batch_id VARCHAR NOT NULL,
         _source_file VARCHAR NOT NULL,
         _source_file_row_number BIGINT NOT NULL,
         _ingested_at TIMESTAMPTZ NOT NULL,
@@ -110,7 +120,9 @@ DDL: tuple[str, ...] = (
         user_id VARCHAR NOT NULL,
         payload JSON NOT NULL,
         payload_hash VARCHAR NOT NULL,
+        _load_batch_id VARCHAR NOT NULL,
         _source_file VARCHAR NOT NULL,
+        _source_file_row_number BIGINT NOT NULL,
         _ingested_at TIMESTAMPTZ NOT NULL,
         _cdc_batch_id VARCHAR NOT NULL,
         _cdc_processed_at TIMESTAMPTZ NOT NULL
@@ -178,6 +190,19 @@ DDL: tuple[str, ...] = (
         updated_at TIMESTAMPTZ NOT NULL
     )
     """,
+    # Operator retractions of CLEAN rows (OPS.SP_RETRACT_EVENT). Incremental models read it
+    # as a change source: retracted_at is its own monotonic clock, occurred_at the date hit.
+    """
+    CREATE TABLE IF NOT EXISTS ops.event_retractions (
+        event_id VARCHAR NOT NULL,
+        source VARCHAR NOT NULL,
+        occurred_at TIMESTAMPTZ NOT NULL,
+        retracted_at TIMESTAMPTZ NOT NULL,
+        reason VARCHAR NOT NULL,
+        retracted_by VARCHAR NOT NULL,
+        PRIMARY KEY (source, event_id)
+    )
+    """,
     """
     CREATE TABLE IF NOT EXISTS ops.cdc_runs (
         cdc_batch_id VARCHAR NOT NULL,
@@ -204,9 +229,58 @@ def connect(db_path: Path | str, *, read_only: bool = False) -> duckdb.DuckDBPyC
     return conn
 
 
+# Bump whenever DDL changes a table that already exists. CREATE TABLE IF NOT EXISTS keeps an
+# older table as it is, and dbt incremental models keep older columns, so a warehouse built by
+# an earlier version would fail later with confusing binder errors instead of at startup.
+LOCAL_SCHEMA_VERSION = 2
+
+
+class StaleLocalWarehouseError(PipelineError):
+    """The DuckDB file was created by an older version of the local DDL."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("DEPLOY_FAILED", message)
+
+
+def _stored_schema_version(conn: duckdb.DuckDBPyConnection) -> int | None:
+    exists = conn.execute(
+        """
+        SELECT count(*) FROM information_schema.tables
+        WHERE table_schema = 'ops' AND table_name = 'local_schema_version'
+        """
+    ).fetchone()
+    if not exists or exists[0] == 0:
+        return None
+    row = conn.execute("SELECT max(version) FROM ops.local_schema_version").fetchone()
+    return None if row is None or row[0] is None else int(row[0])
+
+
+def _has_existing_tables(conn: duckdb.DuckDBPyConnection) -> bool:
+    row = conn.execute(
+        """
+        SELECT count(*) FROM information_schema.tables
+        WHERE table_schema IN ('raw', 'clean', 'quarantine', 'ops')
+        """
+    ).fetchone()
+    return bool(row and row[0])
+
+
 def ensure_schema(conn: duckdb.DuckDBPyConnection) -> None:
+    stored = _stored_schema_version(conn)
+    if stored is None and _has_existing_tables(conn):
+        stored = 1
+    if stored is not None and stored != LOCAL_SCHEMA_VERSION:
+        msg = (
+            f"local warehouse schema version {stored} does not match the code "
+            f"({LOCAL_SCHEMA_VERSION}); the local warehouse is disposable: run "
+            "`srp reset-local` (or delete the DuckDB file) and re-run"
+        )
+        raise StaleLocalWarehouseError(msg)
     for statement in DDL:
         conn.execute(statement)
+    conn.execute("CREATE TABLE IF NOT EXISTS ops.local_schema_version (version INTEGER NOT NULL)")
+    if stored is None:
+        conn.execute("INSERT INTO ops.local_schema_version VALUES (?)", [LOCAL_SCHEMA_VERSION])
 
 
 def utc_now() -> datetime:

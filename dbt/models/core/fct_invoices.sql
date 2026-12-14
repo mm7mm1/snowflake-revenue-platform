@@ -1,14 +1,16 @@
--- Latest state per invoice plus lifecycle timestamps. USD amounts use the spot rate of the
+{%- set as_of_date = get_as_of_date() -%}
+-- Latest state per invoice as of as_of_date plus lifecycle timestamps. USD amounts use the spot rate of the
 -- invoice date (spec 5); amounts stay in local currency as well because reconciliation is
 -- exact only in minor units.
 with invoice_events as (
     select * from {{ ref('stg_billing__invoices') }}
+    where occurred_at < {{ day_end_exclusive(date_literal(as_of_date)) }}
 ),
 
 latest as (
     select *
     from invoice_events
-    qualify row_number() over (partition by invoice_id order by occurred_at desc, entity_version desc) = 1
+    qualify row_number() over (partition by invoice_id order by occurred_at desc, entity_version desc, event_id desc) = 1
 ),
 
 milestones as (

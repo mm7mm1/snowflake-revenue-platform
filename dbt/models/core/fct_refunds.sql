@@ -1,6 +1,8 @@
--- One row per refund. USD at the spot rate of the refund date.
+{%- set as_of_date = get_as_of_date() -%}
+-- One row per refund up to as_of_date. USD at the spot rate of the refund date.
 with refunds as (
     select * from {{ ref('stg_billing__refunds') }}
+    where occurred_at < {{ day_end_exclusive(date_literal(as_of_date)) }}
 ),
 
 customers as (

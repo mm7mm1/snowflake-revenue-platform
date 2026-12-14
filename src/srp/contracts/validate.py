@@ -19,9 +19,10 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, validators
 from jsonschema.exceptions import ValidationError
 from referencing import Registry, Resource
+from referencing.jsonschema import DRAFT202012
 
 INVALID_JSON = "INVALID_JSON"
 CONTRACT_VIOLATION = "CONTRACT_VIOLATION"
@@ -32,6 +33,18 @@ SOURCE_PREFIXES = {
     "fx": "fx/rates/",
 }
 TIMESTAMP_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+def _is_json_integer(_checker: object, instance: object) -> bool:
+    return isinstance(instance, int) and not isinstance(instance, bool)
+
+
+# JSON Schema counts 4900.0 as an integer; the CDC gate (spec 3.2) and the minor-unit money
+# model do not, so "integer" here means an integer literal, as in the local gate.
+StrictValidator: Any = validators.extend(  # type: ignore[no-untyped-call]
+    Draft202012Validator,
+    type_checker=Draft202012Validator.TYPE_CHECKER.redefine("integer", _is_json_integer),
+)
 
 
 def default_contracts_dir() -> Path:
@@ -182,15 +195,17 @@ class Contracts:
         for path in sorted(self.root.rglob("*.schema.json")):
             schema = json.loads(path.read_text(encoding="utf-8"))
             Draft202012Validator.check_schema(schema)
-            resources.append((schema["$id"], Resource.from_contents(schema)))
+            # Without "$schema", jsonschema keeps StrictValidator when it follows a $ref into
+            # another file instead of switching back to the stock 2020-12 validator.
+            schema = {key: value for key, value in schema.items() if key != "$schema"}
+            resource = Resource.from_contents(schema, default_specification=DRAFT202012)
+            resources.append((schema["$id"], resource))
             schemas[path.relative_to(self.root).as_posix()] = schema
         registry: Registry[Any] = Registry().with_resources(resources)
-        self.billing = Draft202012Validator(
+        self.billing = StrictValidator(
             schemas["billing/billing_event.schema.json"], registry=registry
         )
-        self.usage = Draft202012Validator(
-            schemas["product/usage_event.schema.json"], registry=registry
-        )
+        self.usage = StrictValidator(schemas["product/usage_event.schema.json"], registry=registry)
         self.billing_envelope_fields = frozenset(
             schemas["billing/billing_event.schema.json"]["properties"]
         )
@@ -200,7 +215,53 @@ class Contracts:
     def json_problem(self, source: str, record: object) -> str | None:
         validator = self.billing if source == "billing" else self.usage
         errors = sorted(validator.iter_errors(record), key=_error_key)
-        return None if not errors else f"{CONTRACT_VIOLATION}: {describe_error(errors[0])}"
+        if errors:
+            return f"{CONTRACT_VIOLATION}: {describe_error(errors[0])}"
+        problem = cross_field_problem(source, record) if source == "billing" else None
+        return None if problem is None else f"{CONTRACT_VIOLATION}: {problem}"
+
+
+def _ordered(earlier: object, later: object, *, strict: bool) -> bool:
+    """ISO-8601 'Z' timestamps of the contract compare correctly as strings."""
+    if not isinstance(earlier, str) or not isinstance(later, str):
+        return True
+    return earlier < later if strict else earlier <= later
+
+
+def cross_field_problem(source: str, record: object) -> str | None:
+    """Rules of the CDC contract gate (spec 3.2) that compare two values of one record.
+
+    JSON Schema cannot express them, so they live here; the schemas cover every other rule
+    of the gate (tests/unit/contracts/test_contract_parity.py).
+    """
+    if source != "billing" or not isinstance(record, dict):
+        return None
+    data = record.get("data")
+    obj = data.get("object") if isinstance(data, dict) else None
+    if not isinstance(obj, dict):
+        return None
+    problems: list[str] = []
+    if record.get("entity_type") == "subscription":
+        items = _records(obj.get("items"))
+        if len({item.get("billing_interval") for item in items}) > 1:
+            problems.append("data.object.items billing_interval differs between items")
+        start, end = obj.get("current_period_start"), obj.get("current_period_end")
+        if not _ordered(start, end, strict=True):
+            problems.append("data.object.current_period_start must be < current_period_end")
+        discount = obj.get("discount")
+        if isinstance(discount, dict) and not _ordered(
+            discount.get("start"), discount.get("end"), strict=True
+        ):
+            problems.append("data.object.discount.end must be > start")
+    if record.get("entity_type") == "invoice":
+        for i, line in enumerate(_records(obj.get("lines"))):
+            if not _ordered(line.get("period_start"), line.get("period_end"), strict=False):
+                problems.append(f"data.object.lines[{i}].period_start must be <= period_end")
+    return problems[0] if problems else None
+
+
+def _records(value: object) -> list[dict[str, Any]]:
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
 
 
 @dataclass

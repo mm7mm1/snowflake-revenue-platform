@@ -9,7 +9,7 @@ with events as (
     from {{ ref('stg_billing__subscription_events') }}
     qualify row_number() over (
         partition by subscription_id, occurred_at
-        order by entity_version desc
+        order by entity_version desc, event_id desc
     ) = 1
 ),
 

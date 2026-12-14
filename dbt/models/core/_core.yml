@@ -326,7 +326,7 @@ models:
         data_type: decimal(38,6)
 
   - name: fct_daily_subscription_snapshot
-    description: "Subscription x day (incremental, delete+insert on date_day; spec 4.1). End-of-day state and MRR from the first event day until as_of_date or the day the subscription reaches its final canceled state."
+    description: "Subscription x day (incremental, range replacement of every day >= reprocess_from; spec 4.1). End-of-day state and MRR from the first event day until as_of_date or the day the subscription reaches its final canceled state."
     constraints:
       - type: primary_key
         columns: ["date_day", "subscription_id"]
@@ -400,6 +400,9 @@ models:
       - name: crm_watermark
         data_type: timestamp
         description: "{{ doc('crm_watermark') }}"
+      - name: retraction_watermark
+        data_type: timestamp
+        description: "Maximum ops.event_retractions retracted_at visible to the run (operator retractions remove CLEAN rows)."
 
   - name: fct_invoices
     description: "One row per invoice (latest state) with lifecycle timestamps; local, minor-unit and USD (spot at invoice date) amounts."
@@ -575,6 +578,12 @@ models:
 
   - name: fct_payments
     description: "One row per payment attempt; USD at the spot rate of the attempt date."
+    data_tests:
+      # First-attempt and dunning metrics count invoices by attempt 1; a second attempt 1
+      # with a new payment_id would double them.
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["invoice_id", "attempt_number"]
     columns:
       - name: payment_id
         data_type: varchar
@@ -690,7 +699,7 @@ models:
           - not_null
 
   - name: fct_daily_account_usage
-    description: "Customer x UTC day with at least one usage event (incremental, delete+insert on date_day with change-driven reprocessing and a lookback)."
+    description: "Customer x UTC day with at least one usage event (incremental, range replacement of every day >= reprocess_from with change-driven reprocessing and a lookback; spec 4.1)."
     constraints:
       - type: primary_key
         columns: ["date_day", "customer_id"]
@@ -745,3 +754,6 @@ models:
       - name: crm_watermark
         data_type: timestamp
         description: "{{ doc('crm_watermark') }}"
+      - name: retraction_watermark
+        data_type: timestamp
+        description: "Maximum ops.event_retractions retracted_at visible to the run (operator retractions remove CLEAN rows)."

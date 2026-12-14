@@ -20,4 +20,4 @@ select
     occurred_at as last_changed_at,
     entity_version
 from events
-qualify row_number() over (partition by entity_id order by occurred_at desc, entity_version desc) = 1
+qualify row_number() over (partition by entity_id order by occurred_at desc, entity_version desc, event_id desc) = 1

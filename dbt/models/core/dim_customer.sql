@@ -8,7 +8,7 @@ with billing as (
     from {{ ref('stg_billing__customers') }}
     qualify row_number() over (
         partition by customer_id, occurred_at
-        order by entity_version desc
+        order by entity_version desc, event_id desc
     ) = 1
 ),
 
@@ -91,7 +91,7 @@ with_billing as (
         and billing.occurred_at <= versions.valid_from
     qualify row_number() over (
         partition by versions.customer_id, versions.valid_from
-        order by billing.occurred_at desc, billing.entity_version desc
+        order by billing.occurred_at desc, billing.entity_version desc, billing.event_id desc
     ) = 1
 ),
 
@@ -113,7 +113,7 @@ with_crm as (
         and crm_versions.modified_at <= with_billing.valid_from
     qualify row_number() over (
         partition by with_billing.customer_id, with_billing.valid_from
-        order by crm_versions.modified_at desc nulls last
+        order by crm_versions.modified_at desc nulls last, crm_versions.account_id
     ) = 1
 ),
 

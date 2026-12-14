@@ -162,6 +162,10 @@ class _SourceBatch:
         self.batch_id = f"load-{source.name}-{self.started_at:%Y%m%dT%H%M%S%f}Z"
         self.result = BatchResult(self.batch_id, source.name, "RUNNING")
         self.last_ingested: datetime | None = None
+        # A stage holds one object per path, so one COPY reads a path at most once even with
+        # FORCE; a re-delivered name in the manifest must not load twice into one batch (it
+        # would duplicate the RAW row identity batch + file + row).
+        self.loaded_paths: set[str] = set()
 
     def run(self, deliveries: list[Delivery], fail_after_files: int | None) -> BatchResult:
         conn = self.conn
@@ -256,7 +260,7 @@ class _SourceBatch:
             return _failed(path, None, "file not found", error_class="SOURCE_MISSING")
         content = file_path.read_bytes()
         content_key = hashlib.sha256(content).hexdigest()
-        if not self.force and self._is_registered(path, content_key):
+        if path in self.loaded_paths or (not self.force and self._is_registered(path, content_key)):
             return FileOutcome(path, content_key, "SKIPPED_ALREADY_LOADED", 0, 0)
         try:
             parsed = _parse(self.source, content)
@@ -277,6 +281,7 @@ class _SourceBatch:
             self._evolve_schema(parsed.columns, path, ingested_at)
             self._insert_csv(path, ingested_at, parsed)
         rows = len(parsed.rows)
+        self.loaded_paths.add(path)
         self.conn.execute(
             "INSERT INTO ops.file_registry VALUES (?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (file_name, file_content_key) DO UPDATE SET "

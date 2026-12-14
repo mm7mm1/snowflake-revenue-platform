@@ -71,7 +71,22 @@ and never makes a record invalid. `SRP_CONTRACTS_DIR` overrides the contracts di
 - Consumers must not rely on field order in JSON, on line order in files, or on file
   delivery order; ordering comes from `(occurred_at, entity_version)` and FX
   `published_at`.
-- The CDC step (spec 3.2, rule 3) checks a subset of these contracts at load time; the full
-  schemas are stricter and run offline (`srp validate-contracts`, tests). Every violation the
-  generator injects falls inside the rule-3 subset, so both quarantine the same records.
+- The CDC gate (spec 3.2, rule 3) checks every field that staging parses or that changes a
+  metric (types, enums, ranges such as `percent_off` 1..100, cross-field order such as
+  `current_period_start < current_period_end`), so nothing that would fail a cast or
+  silently change MRR reaches the insert-only CLEAN tables. The full schemas still check
+  more (id patterns, formats of unused fields) and run offline (`srp validate-contracts`).
+  `tests/unit/contracts/test_contract_parity.py` requires both to reject one mutation per
+  gate rule. Rules JSON Schema cannot express (equal item intervals, period order, discount
+  end after start) are implemented in `srp.contracts.validate.cross_field_problem`.
 - Quarantined records are reprocessed after a fix at the source, never edited in place.
+  Each record has `QUARANTINE_ID = sha256(_load_batch_id|_source_file|_source_file_row_number|error_code)`
+  (hex), so re-detection (stale-stream recovery) never duplicates it and a FORCE reload
+  (new batch) creates new records. Replay appends the corrected line to RAW as batch
+  `replay-<source>-<ts>Z` with the original file and row and `_replay_of_quarantine_id`,
+  and marks the record `RESOLUTION = 'REPLAYED'` (`'DISMISSED'` when no line is supplied).
+- Retraction withdraws an accepted event: one transaction deletes the CLEAN row, inserts a
+  quarantine record `ERROR_CODE = 'RETRACTED'` (resolved, `DISMISSED`) and a row in
+  `OPS.EVENT_RETRACTIONS (event_id, source, occurred_at, retracted_at, reason, retracted_by)`
+  with `source` = `billing_events` or `product_usage_events`. Later copies of a retracted
+  event are quarantined as `RETRACTED`.

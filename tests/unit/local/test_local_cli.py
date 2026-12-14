@@ -33,13 +33,15 @@ def test_load_and_cdc_commands_print_banner(tmp_path, fixture_landing, capsys) -
     assert "read 14, inserted 0, duplicate 11, quarantined 3" in out
 
 
-def test_load_reports_failed_files(tmp_path, landing, capsys) -> None:
+def test_incomplete_load_exits_non_zero_unless_allowed(tmp_path, landing, capsys) -> None:
     path = "billing/events/date=2024-03-01/billing_events_20240301T100000Z_001.jsonl"
     landing.add(path, b"\xff\n", "2024-03-01T11:00:00Z")
-    assert (
-        run(["load-local", "--landing", str(landing.root), "--db", str(tmp_path / "w.duckdb")]) == 0
-    )
-    assert f"LOAD_FAILED {path}: invalid UTF-8 at byte 0" in capsys.readouterr().out
+    argv = ["load-local", "--landing", str(landing.root), "--db", str(tmp_path / "w.duckdb")]
+    assert run(argv) == 1
+    captured = capsys.readouterr()
+    assert f"LOAD_FAILED {path}: invalid UTF-8 at byte 0" in captured.out
+    assert f"failed files: billing_events:{path}" in captured.err
+    assert run([*argv, "--allow-partial"]) == 0
 
 
 def test_missing_landing_exits_non_zero(tmp_path, capsys) -> None:
@@ -77,7 +79,7 @@ def test_replay_export_and_corrections(tmp_path, fixture_landing, capsys) -> Non
         )
         == 0
     )
-    assert "replayed 0, discarded 1" in capsys.readouterr().out
+    assert "replayed 0, dismissed 1" in capsys.readouterr().out
 
 
 def test_reset_removes_only_duckdb_files(tmp_path, capsys) -> None:

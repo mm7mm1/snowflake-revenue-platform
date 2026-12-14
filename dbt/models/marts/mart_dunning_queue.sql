@@ -5,11 +5,18 @@
   not support dbt model contracts, so the contract is disabled on every adapter.
   Snowflake prerequisite: change tracking on CLEAN.BILLING_EVENTS and RAW.FX_RATES (the
   transformer role does not own them, so it cannot enable it itself).
+
+  Refresh ownership comes from var dunning_queue_target_lag. Unset (dev, test, CI): no
+  TARGET_LAG, so dbt-snowflake 1.12 creates the table with SCHEDULER = DISABLE and runs
+  ALTER DYNAMIC TABLE ... REFRESH on every dbt run; Snowflake never refreshes it in the
+  background, so idle environments cost nothing. 'downstream' would not work here: with no
+  downstream dynamic table Snowflake never refreshes it, and dbt 1.12 skips an unchanged
+  dynamic table whose scheduler is enabled. Production sets '1 hour' (SCHEDULER = ENABLE).
 -#}
 {{
     config(
         materialized=('dynamic_table' if target.type == 'snowflake' else 'table'),
-        target_lag='1 hour',
+        target_lag=var('dunning_queue_target_lag', none),
         snowflake_warehouse=(var('dynamic_table_warehouse', none) or target.get('warehouse')),
         refresh_mode='AUTO',
         contract={'enforced': false}
@@ -19,7 +26,7 @@
 with invoice_states as (
     select *
     from {{ ref('stg_billing__invoices') }}
-    qualify row_number() over (partition by invoice_id order by occurred_at desc, entity_version desc) = 1
+    qualify row_number() over (partition by invoice_id order by occurred_at desc, entity_version desc, event_id desc) = 1
 ),
 
 last_failures as (
@@ -29,7 +36,7 @@ last_failures as (
         attempted_at as last_failed_attempt_at
     from {{ ref('stg_billing__payments') }}
     where status = 'failed'
-    qualify row_number() over (partition by invoice_id order by attempt_number desc, attempted_at desc) = 1
+    qualify row_number() over (partition by invoice_id order by attempt_number desc, attempted_at desc, payment_id desc) = 1
 ),
 
 -- Latest published spot rate per currency: an operational approximation for prioritising,

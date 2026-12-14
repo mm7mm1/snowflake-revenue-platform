@@ -6,7 +6,12 @@ the simulation state and not from events, and the hand-calculated golden scenari
 
 Tolerances: customer month-end MRR 0.000001 USD (both sides round to 6 decimals per item);
 monthly cash 0.01 USD per month (spot-rate conversion and rounding order may differ); the
-MRR identity is checked exactly.
+MRR identity is checked exactly. Rates (monthly and trailing-12-month GRR/NRR, logo churn,
+cohort retention, payment failure rate) are recomputed here in plain Python from the truth
+files with the spec 5.3/5.4 formulas, not from mart columns, and compared at 0.000001: both
+sides round the same exact decimal ratio half away from zero to 6 places, so they agree
+exactly unless an input differs, and one unit of the last place absorbs a rounding-boundary
+flip caused by an MRR difference within the MRR tolerance.
 """
 
 from __future__ import annotations
@@ -16,7 +21,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Final
 
@@ -25,6 +30,8 @@ import duckdb
 Month = tuple[int, int]
 MRR_TOLERANCE: Final = Decimal("0.000001")
 CASH_TOLERANCE: Final = Decimal("0.01")
+RATE_TOLERANCE: Final = Decimal("0.000001")
+_RATE_QUANTUM: Final = Decimal("0.000001")
 MAX_DIFFS: Final = 10
 MOVEMENTS: Final[tuple[str, ...]] = ("new", "reactivation", "expansion", "contraction", "churn")
 _ZERO: Final = Decimal(0)
@@ -83,7 +90,8 @@ class CheckResult:
 
     @property
     def ok(self) -> bool:
-        return self.skipped_reason is not None or self.mismatches == 0
+        # A skipped check is a failure: an oracle that silently does not run proves nothing.
+        return self.skipped_reason is None and self.mismatches == 0
 
     def add_diff(self, text: str) -> None:
         self.mismatches += 1
@@ -424,6 +432,183 @@ def check_monthly_values(
     return compare_keyed(name, flatten(expected), flatten(actual), tolerance)
 
 
+# --- rates (spec sections 5.3 and 5.4) -------------------------------------------------------
+
+
+def rate(numerator: Decimal, denominator: Decimal) -> Decimal | None:
+    """Exact ratio rounded half away from zero to 6 places; None for a zero denominator."""
+    if denominator == 0:
+        return None
+    return (numerator / denominator).quantize(_RATE_QUANTUM, rounding=ROUND_HALF_UP)
+
+
+def add_month(month: Month, months: int) -> Month:
+    index = month[0] * 12 + month[1] - 1 + months
+    return (index // 12, index % 12 + 1)
+
+
+def expected_monthly_rates(
+    customer_mrr: Mapping[str, Mapping[Month, Decimal]],
+) -> dict[Month, dict[str, Decimal | None]]:
+    """Logo churn, monthly GRR/NRR and trailing-12-month GRR/NRR per month (spec 5.3)."""
+    months = sorted({m for by_month in customer_mrr.values() for m in by_month})
+    movements = expected_movements(customer_mrr)
+    result: dict[Month, dict[str, Decimal | None]] = {}
+    for month in months:
+        prev = previous_month(month)
+        base = add_month(month, -12)
+        opening = churn = contraction = expansion = t12_base = t12_now = t12_capped = _ZERO
+        opening_customers = churned_customers = 0
+        for customer, by_month in customer_mrr.items():
+            opening_mrr = by_month.get(prev, _ZERO)
+            if opening_mrr > 0:
+                opening += opening_mrr
+                opening_customers += 1
+            amounts = movements.get((customer, month), {})
+            churn += amounts.get("churn", _ZERO)
+            contraction += amounts.get("contraction", _ZERO)
+            expansion += amounts.get("expansion", _ZERO)
+            churned_customers += 1 if "churn" in amounts else 0
+            base_mrr = by_month.get(base, _ZERO)
+            if base_mrr > 0:
+                now = by_month.get(month, _ZERO)
+                t12_base += base_mrr
+                t12_now += now
+                t12_capped += min(now, base_mrr)
+        result[month] = {
+            "logo_churn_rate": rate(Decimal(churned_customers), Decimal(opening_customers)),
+            "gross_revenue_retention": rate(opening - churn - contraction, opening),
+            "net_revenue_retention": rate(opening - churn - contraction + expansion, opening),
+            "trailing_12m_net_revenue_retention": rate(t12_now, t12_base),
+            "trailing_12m_gross_revenue_retention": rate(t12_capped, t12_base),
+        }
+    return result
+
+
+def expected_cohort_retention(
+    customer_mrr: Mapping[str, Mapping[Month, Decimal]],
+) -> dict[tuple[Month, int], dict[str, Decimal | None]]:
+    """Logo and net revenue retention per cohort month and months since cohort (spec 5.3)."""
+    last = max((m for by_month in customer_mrr.values() for m in by_month), default=None)
+    cohorts: dict[Month, list[str]] = defaultdict(list)
+    for customer, by_month in customer_mrr.items():
+        active = [m for m, v in by_month.items() if v > 0]
+        if active:
+            cohorts[min(active)].append(customer)
+    result: dict[tuple[Month, int], dict[str, Decimal | None]] = {}
+    for cohort, customers in cohorts.items():
+        start_mrr = sum((customer_mrr[c][cohort] for c in customers), _ZERO)
+        k = 0
+        while last is not None and add_month(cohort, k) <= last:
+            month = add_month(cohort, k)
+            values = [customer_mrr[c].get(month, _ZERO) for c in customers]
+            retained = sum(1 for v in values if v > 0)
+            result[(cohort, k)] = {
+                "logo_retention_rate": rate(Decimal(retained), Decimal(len(customers))),
+                "net_revenue_retention_rate": rate(sum(values, _ZERO), start_mrr),
+            }
+            k += 1
+    return result
+
+
+def _compare_rates(
+    name: str,
+    expected: Mapping[tuple[str, ...], Decimal | None],
+    actual: Mapping[tuple[str, ...], Decimal | None],
+) -> CheckResult:
+    """Keyed comparison where None (undefined rate) must match None."""
+    result = CheckResult(name, 0)
+    for key in sorted(set(expected) | set(actual)):
+        result.compared += 1
+        if key not in expected or key not in actual:
+            side = "expected only" if key in expected else "actual only"
+            result.add_diff(f"{'/'.join(key)}: {side}")
+            continue
+        exp, act = expected[key], actual[key]
+        if exp is None or act is None:
+            if exp is not act:
+                result.add_diff(f"{'/'.join(key)}: expected {exp}, actual {act}")
+        elif abs(exp - act) > RATE_TOLERANCE:
+            result.add_diff(f"{'/'.join(key)}: expected {exp}, actual {act}, diff {act - exp}")
+    return result
+
+
+def _optional_decimal(value: object) -> Decimal | None:
+    return None if value is None else to_decimal(value)
+
+
+def check_monthly_rates(
+    truth_mrr: Mapping[str, Mapping[Month, Decimal]], wh: Warehouse
+) -> CheckResult:
+    columns = (
+        "logo_churn_rate",
+        "gross_revenue_retention",
+        "net_revenue_retention",
+        "trailing_12m_net_revenue_retention",
+        "trailing_12m_gross_revenue_retention",
+    )
+    expected: dict[tuple[str, ...], Decimal | None] = {
+        (month_label(month), column): values[column]
+        for month, values in expected_monthly_rates(truth_mrr).items()
+        for column in columns
+    }
+    actual: dict[tuple[str, ...], Decimal | None] = {
+        (month_label(parse_month(row[0])), column): _optional_decimal(value)
+        for row in wh.rows("mart_mrr_monthly", ["month_start", *columns])
+        for column, value in zip(columns, row[1:], strict=True)
+    }
+    return _compare_rates(
+        "mart_mrr_monthly logo churn, GRR, NRR, T12M GRR/NRR vs truth (tolerance 0.000001)",
+        expected,
+        actual,
+    )
+
+
+def check_cohort_retention(
+    truth_mrr: Mapping[str, Mapping[Month, Decimal]], wh: Warehouse
+) -> CheckResult:
+    def flatten(
+        data: Mapping[tuple[Month, int], Mapping[str, Decimal | None]],
+    ) -> dict[tuple[str, ...], Decimal | None]:
+        return {
+            (month_label(cohort), str(k), metric): value
+            for (cohort, k), metrics in data.items()
+            for metric, value in metrics.items()
+        }
+
+    actual: dict[tuple[Month, int], dict[str, Decimal | None]] = {}
+    columns = ["logo_retention_rate", "net_revenue_retention_rate"]
+    for row in wh.rows(
+        "mart_customer_retention", ["cohort_month", "months_since_cohort", *columns]
+    ):
+        actual[(parse_month(row[0]), int(str(row[1])))] = {
+            column: _optional_decimal(value) for column, value in zip(columns, row[2:], strict=True)
+        }
+    return _compare_rates(
+        "mart_customer_retention logo and net revenue retention vs truth (tolerance 0.000001)",
+        flatten(expected_cohort_retention(truth_mrr)),
+        flatten(actual),
+    )
+
+
+def check_payment_failure_rate(attempts_path: Path, wh: Warehouse) -> CheckResult:
+    expected: dict[tuple[str, ...], Decimal | None] = {
+        (month_label(month), "payment_failure_rate"): rate(
+            values["failed_attempts"], values["attempts"]
+        )
+        for month, values in read_truth_monthly(
+            attempts_path, ("attempts", "failed_attempts")
+        ).items()
+    }
+    actual: dict[tuple[str, ...], Decimal | None] = {
+        (month_label(parse_month(month)), "payment_failure_rate"): _optional_decimal(value)
+        for month, value in wh.rows(
+            "mart_payment_health_monthly", ["month_start", "payment_failure_rate"]
+        )
+    }
+    return _compare_rates("payment failure rate vs truth (tolerance 0.000001)", expected, actual)
+
+
 def verify_against_truth(db_path: Path, truth: Path) -> VerificationReport:
     """Exit-code friendly verification of the local marts against generator ground truth."""
     report = VerificationReport(f"verify-local {db_path} against {truth}")
@@ -446,17 +631,19 @@ def verify_against_truth(db_path: Path, truth: Path) -> VerificationReport:
                 "monthly cash vs truth (tolerance 0.01 per month)", cash_truth, cash, CASH_TOLERANCE
             )
         )
+        report.checks.append(check_monthly_rates(truth_mrr, wh))
+        report.checks.append(check_cohort_retention(truth_mrr, wh))
         attempts_path = truth / "payment_attempts_monthly.csv"
-        if attempts_path.is_file():
-            attempts = read_monthly(wh, "mart_payment_health_monthly", ATTEMPT_COLUMNS)
-            report.checks.append(
-                check_monthly_values(
-                    "payment attempts vs truth (exact)",
-                    read_truth_monthly(attempts_path, ATTEMPT_COLUMNS),
-                    attempts,
-                    _ZERO,
-                )
+        attempts = read_monthly(wh, "mart_payment_health_monthly", ATTEMPT_COLUMNS)
+        report.checks.append(
+            check_monthly_values(
+                "payment attempts vs truth (exact)",
+                read_truth_monthly(attempts_path, ATTEMPT_COLUMNS),
+                attempts,
+                _ZERO,
             )
+        )
+        report.checks.append(check_payment_failure_rate(attempts_path, wh))
     finally:
         conn.close()
     return report

@@ -1,8 +1,9 @@
 {{ config(materialized='table') }}
 {%- set as_of_date = get_as_of_date() -%}
 
--- Spot rates for every calendar day from the first published rate to as_of_date. Weekends
--- and holidays carry the last published rate forward; USD is 1 by definition.
+-- Spot rates for every calendar day up to as_of_date: foreign currencies from their first
+-- published rate (weekends and holidays carry the last rate forward), USD = 1 on every day
+-- of the calendar, so a USD transaction never depends on FX files having arrived.
 with rates as (
     select
         currency,
@@ -16,8 +17,7 @@ with rates as (
 calendar as (
     select date_day
     from {{ ref('dim_date') }}
-    where date_day >= (select min(rate_date) from rates)
-        and date_day <= {{ date_literal(as_of_date) }}
+    where date_day <= {{ date_literal(as_of_date) }}
 ),
 
 foreign_currencies as (

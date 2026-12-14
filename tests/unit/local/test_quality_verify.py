@@ -10,13 +10,17 @@ import duckdb
 import pytest
 
 from srp.quality.verify import (
+    CheckResult,
     VerificationError,
     Warehouse,
     check_customer_mrr,
     check_mrr_identity,
     compare_keyed,
+    expected_cohort_retention,
+    expected_monthly_rates,
     expected_movements,
     parse_month,
+    rate,
     verify_against_truth,
     verify_golden,
 )
@@ -139,3 +143,44 @@ def test_verify_golden_compares_expected_csv(tmp_path: Path) -> None:
     assert not report.ok
     assert report.checks[0].mismatches == 1  # 0.000001 is within tolerance, 0.1 is not
     assert "cus_1/2024-04/mrr_usd: expected 245.1, actual 245.000000" in report.render()
+
+
+RATE_MRR = {
+    "A": {(2024, 1): D("100"), (2024, 2): D("150"), (2024, 3): D("0")},
+    "B": {(2024, 2): D("50"), (2024, 3): D("50")},
+}
+
+
+def test_rate_rounds_half_away_from_zero_and_handles_zero_denominator() -> None:
+    assert rate(D(1), D(3)) == D("0.333333")
+    assert rate(D(2), D(3)) == D("0.666667")
+    assert rate(D(1), D(0)) is None
+
+
+def test_monthly_rates_follow_spec_5_3() -> None:
+    rates = expected_monthly_rates(RATE_MRR)
+    assert rates[(2024, 1)]["gross_revenue_retention"] is None  # no opening MRR
+    feb, mar = rates[(2024, 2)], rates[(2024, 3)]
+    assert (feb["logo_churn_rate"], feb["gross_revenue_retention"]) == (D(0), D(1))
+    assert feb["net_revenue_retention"] == D("1.5")  # A expands 100 -> 150; B is new
+    assert mar["logo_churn_rate"] == D("0.5")  # A churns out of A, B
+    assert mar["gross_revenue_retention"] == mar["net_revenue_retention"] == D("0.25")
+    assert mar["trailing_12m_net_revenue_retention"] is None  # no base month yet
+
+
+def test_cohort_retention_follows_spec_5_3() -> None:
+    cohorts = expected_cohort_retention(RATE_MRR)
+    assert cohorts[((2024, 1), 1)] == {
+        "logo_retention_rate": D(1),
+        "net_revenue_retention_rate": D("1.5"),
+    }
+    assert cohorts[((2024, 1), 2)] == {
+        "logo_retention_rate": D(0),
+        "net_revenue_retention_rate": D(0),
+    }
+    assert cohorts[((2024, 2), 1)]["net_revenue_retention_rate"] == D(1)
+    assert ((2024, 2), 2) not in cohorts  # past the last month
+
+
+def test_skipped_check_fails() -> None:
+    assert not CheckResult("unmapped expected file", 0, skipped_reason="no mart").ok

@@ -11,13 +11,21 @@ import json
 import re
 import shutil
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import duckdb
 import pytest
 
-from srp.local.cdc import BILLING_CDC, USAGE_CDC, run_cdc
+from srp.local.cdc import (
+    BILLING_CDC,
+    USAGE_CDC,
+    export_quarantine,
+    read_corrections,
+    replay_quarantine,
+    retract_event,
+    run_cdc,
+)
 from srp.local.db import connect
 from srp.local.errors import PipelineError
 from srp.local.loader import load_landing
@@ -82,10 +90,151 @@ def ingest(db_path: Path, landing: Path, *, until: datetime | None = None) -> No
         conn.close()
 
 
-def build(db_path: Path, **kwargs) -> None:
-    run_dbt(
+def build(db_path: Path, **kwargs) -> dict[str, date]:
+    """Run `dbt build`; return reprocess_from per incremental daily fact that logged one."""
+    completed = run_dbt(
         "build", db_path=db_path, project_dir=DBT_DIR, profiles_dir=DBT_DIR, capture=True, **kwargs
     )
+    logged: dict[str, set[date]] = {}
+    for model, value in REPROCESS_LOG.findall(completed.stdout or ""):
+        logged.setdefault(model, set()).add(date.fromisoformat(value))
+    assert all(len(values) == 1 for values in logged.values()), logged
+    return {model: values.pop() for model, values in logged.items()}
+
+
+# Logged by dbt/macros/incremental_reprocess_from.sql once per incremental run of a fact.
+REPROCESS_LOG = re.compile(r'incremental_reprocess_from\("[^"]+"\."core"\."(\w+)"\) = (\S+)')
+SNAPSHOT = "fct_daily_subscription_snapshot"
+USAGE = "fct_daily_account_usage"
+LOOKBACK_DAYS = 3  # snapshot_lookback_days and usage_lookback_days in dbt_project.yml
+# Change sources of each fact (spec 4.1): (relation, date column, loaded-at column, watermark).
+CHANGE_SOURCES = {
+    SNAPSHOT: {
+        "subscription_events": (
+            "staging.stg_billing__subscription_events",
+            "occurred_at",
+            "_cdc_processed_at",
+            "source_watermark",
+        ),
+        "customers": (
+            "staging.stg_billing__customers",
+            "occurred_at",
+            "_cdc_processed_at",
+            "source_watermark",
+        ),
+        "crm_accounts": (
+            "staging.stg_crm__accounts",
+            "modified_at",
+            "_ingested_at",
+            "crm_watermark",
+        ),
+        "retractions": (
+            "(SELECT * FROM ops.event_retractions WHERE source = 'billing_events')",
+            "occurred_at",
+            "retracted_at",
+            "retraction_watermark",
+        ),
+    },
+    USAGE: {
+        "usage_events": (
+            "staging.stg_product__usage_events",
+            "occurred_at",
+            "_cdc_processed_at",
+            "source_watermark",
+        ),
+        "customers": (
+            "staging.stg_billing__customers",
+            "occurred_at",
+            "_cdc_processed_at",
+            "billing_watermark",
+        ),
+        "crm_accounts": (
+            "staging.stg_crm__accounts",
+            "modified_at",
+            "_ingested_at",
+            "crm_watermark",
+        ),
+        "retractions": (
+            "(SELECT * FROM ops.event_retractions WHERE source = 'product_usage_events')",
+            "occurred_at",
+            "retracted_at",
+            "retraction_watermark",
+        ),
+    },
+}
+
+
+def _utc(column: str) -> str:
+    return f"CAST(timezone('UTC', CAST({column} AS TIMESTAMPTZ)) AS TIMESTAMP)"
+
+
+def stored_state(db_path: Path, model: str) -> dict[str, object] | None:
+    """Last stored day and watermarks of a daily fact before the next incremental run."""
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        watermarks = sorted({source[3] for source in CHANGE_SOURCES[model].values()})
+        selected = ", ".join(f"max({w})" for w in ["date_day", *watermarks])
+        try:
+            row = conn.execute(f"SELECT {selected} FROM core.{model}").fetchone()
+        except duckdb.CatalogException:
+            return None
+    finally:
+        conn.close()
+    assert row is not None
+    return dict(zip(["last_day", *watermarks], row, strict=True))
+
+
+def change_candidates(db_path: Path, model: str, state: dict[str, object]) -> dict[str, date]:
+    """Earliest business date of the rows each change source received since `state`.
+
+    The expected reprocess_from of spec 4.1, recomputed from the warehouse rows and not from
+    the macro, so a change source missing from dbt/macros/change_sources.sql shows up here.
+    """
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        conn.execute("SET TimeZone = 'UTC'")
+        candidates: dict[str, date] = {}
+        for name, (relation, date_column, loaded_column, watermark) in CHANGE_SOURCES[
+            model
+        ].items():
+            found = conn.execute(
+                f"SELECT min(CAST({_utc(date_column)} AS DATE)) FROM {relation} AS r "
+                f"WHERE {_utc(loaded_column)} > coalesce(?, TIMESTAMP '1900-01-01')",
+                [state[watermark]],
+            ).fetchone()
+            if found and found[0] is not None:
+                candidates[name] = found[0]
+        as_of = conn.execute(
+            f"SELECT max(CAST({_utc('occurred_at')} AS DATE)) FROM clean.billing_events"
+        ).fetchone()
+    finally:
+        conn.close()
+    last_day = state["last_day"]
+    assert isinstance(last_day, date) and as_of is not None
+    candidates["day_after_last_stored_day"] = last_day + timedelta(days=1)
+    candidates["lookback"] = as_of[0] - timedelta(days=LOOKBACK_DAYS)
+    return candidates
+
+
+def build_and_check_reprocess_from(db_path: Path, **kwargs) -> dict[str, dict[str, date]]:
+    """Incremental build that must start each daily fact at its earliest changed date.
+
+    Returns the change candidates per fact; a fact built from empty logs nothing.
+    """
+    states = {model: stored_state(db_path, model) for model in (SNAPSHOT, USAGE)}
+    logged = build(db_path, **kwargs)
+    result: dict[str, dict[str, date]] = {}
+    for model, state in states.items():
+        if state is None or state["last_day"] is None:
+            assert model not in logged, f"{model} logged reprocess_from on a full build"
+            continue
+        as_of_var = kwargs.get("dbt_vars", {}).get("as_of_date")
+        candidates = change_candidates(db_path, model, state)
+        if as_of_var:
+            candidates["lookback"] = date.fromisoformat(as_of_var) - timedelta(days=LOOKBACK_DAYS)
+        assert logged.get(model) == min(candidates.values()), (model, logged, candidates)
+        result[model] = candidates
+    return result
 
 
 def assert_matches_truth(db_path: Path, truth: Path) -> None:
@@ -156,7 +305,7 @@ def test_incremental_cutoffs_equal_full_build_and_truth(tiny, full_build, tmp_pa
     db = tmp_path / "incremental.duckdb"
     for until in [*cutoffs(tiny, (0.33, 0.66)), None]:
         ingest(db, tiny.landing, until=until)
-        build(db)
+        build_and_check_reprocess_from(db)
     assert_same_marts(db, full_build)
     assert_matches_truth(db, tiny.truth)
 
@@ -294,16 +443,45 @@ def test_invalid_json_lines_are_quarantined(full_ingest: Path, tiny: Dataset) ->
     assert quarantined == len(injected)
 
 
+def _late_subscription_file(dataset: Dataset) -> tuple[datetime, date]:
+    """Delivery time and earliest subscription date of the late file with the largest lag."""
+    best: tuple[timedelta, datetime, date] | None = None
+    for path in dataset.anomaly_files("LATE_FILE"):
+        events = []
+        for line in (dataset.landing / path).read_text().splitlines():
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        days = [
+            parse_utc(e["occurred_at"]).date() for e in events if e["entity_type"] == "subscription"
+        ]
+        if not days:
+            continue
+        delivered = min(dataset.delivered(path))
+        lag = delivered - datetime.combine(min(days), datetime.min.time(), delivered.tzinfo)
+        if best is None or lag > best[0]:
+            best = (lag, delivered, min(days))
+    assert best is not None, "no late billing file with subscription events"
+    return best[1], best[2]
+
+
 def test_late_subscription_changes_and_corrections(tiny, full_build, tmp_path) -> None:
     """Scenarios 4 and 7: late files and historical corrections arrive after a dbt build."""
     late = tiny.anomaly_files("LATE_FILE") + tiny.anomaly_files("HISTORICAL_CORRECTION")
     assert late, "generator injected no late billing files or corrections"
-    first_arrival = min(min(tiny.delivered(path)) for path in late)
+    delivered, late_day = _late_subscription_file(tiny)
     db = tmp_path / "w.duckdb"
-    ingest(db, tiny.landing, until=first_arrival - timedelta(seconds=1))
+    ingest(db, tiny.landing, until=delivered - timedelta(seconds=1))
     build(db)
+    ingest(db, tiny.landing, until=delivered)
+    candidates = build_and_check_reprocess_from(db)[SNAPSHOT]
+    # The late subscription change alone decides the date: dropping that change source from
+    # dbt/macros/change_sources.sql makes the logged date later and fails the check above.
+    others = [day for name, day in candidates.items() if name != "subscription_events"]
+    assert candidates["subscription_events"] == late_day < min(others), candidates
     ingest(db, tiny.landing)
-    build(db)
+    build_and_check_reprocess_from(db)
     assert_same_marts(db, full_build)
     assert_matches_truth(db, tiny.truth)
     conn = duckdb.connect(str(db), read_only=True)
@@ -453,3 +631,235 @@ def test_streamlit_app_renders_without_errors(full_build: Path, monkeypatch) -> 
     assert not app.error
     assert "Closing MRR" in [m.label for m in app.metric]
     assert len(app.tabs) == 4
+
+
+# --- incremental semantics, replay and retraction (review H1-H4, M2, M5) --------------------
+
+GOLDEN_LANDING = REPO_ROOT / "tests" / "golden" / "landing"
+# The golden window ends 2024-08-31; a fixed as_of keeps trailing days that can become empty.
+GOLDEN_AS_OF = {"as_of_date": "2024-08-31"}
+
+
+def golden_copy(target: Path) -> Path:
+    shutil.copytree(GOLDEN_LANDING, target)
+    return target
+
+
+def deliver(landing: Path, path: str, lines: list[str], delivered_at: str, source: str) -> None:
+    (landing / path).parent.mkdir(parents=True, exist_ok=True)
+    (landing / path).write_text("".join(line + "\n" for line in lines))
+    entry = {"path": path, "delivered_at": delivered_at, "source": source, "records": len(lines)}
+    with (landing / "_manifests" / "deliveries.jsonl").open("a") as manifest:
+        manifest.write(json.dumps(entry) + "\n")
+
+
+def full_refresh_copy(db: Path, target: Path, **kwargs) -> Path:
+    shutil.copy(db, target)
+    run_dbt(
+        "build",
+        db_path=target,
+        project_dir=DBT_DIR,
+        profiles_dir=DBT_DIR,
+        capture=True,
+        full_refresh=True,
+        **kwargs,
+    )
+    return target
+
+
+def query(db: Path, sql: str, params: list[object] | None = None) -> list[tuple]:
+    conn = duckdb.connect(str(db), read_only=True)
+    try:
+        conn.execute("SET TimeZone = 'UTC'")
+        return conn.execute(sql, params or []).fetchall()
+    finally:
+        conn.close()
+
+
+def test_late_cancellation_empties_trailing_days(requires_dbt, tmp_path) -> None:
+    """H1/H2: recomputed days that lose every row disappear, exactly as in a full refresh."""
+    landing = golden_copy(tmp_path / "landing")
+    db = tmp_path / "w.duckdb"
+    ingest(db, landing)
+    build(db, dbt_vars=GOLDEN_AS_OF)
+    canceled_at = "2024-08-20T09:00:00Z"
+    latest = query(
+        db,
+        "SELECT arg_max(CAST(payload AS VARCHAR), entity_version) FROM clean.billing_events "
+        "WHERE entity_type = 'subscription' GROUP BY entity_id ORDER BY entity_id",
+    )
+    cancellations = []
+    for (payload,) in latest:
+        event = json.loads(payload)
+        obj = event["data"]["object"]
+        if obj["status"] == "canceled":
+            continue
+        obj.update(
+            status="canceled",
+            canceled_at=canceled_at,
+            ended_at=canceled_at,
+            cancel_at_period_end=False,
+            cancellation_reason="customer_request",
+        )
+        event.update(
+            event_id=f"evt_latecancel{len(cancellations) + 1}",
+            event_type="subscription.canceled",
+            occurred_at=canceled_at,
+            emitted_at=canceled_at,
+            entity_version=event["entity_version"] + 1,
+            supersedes_event_id=None,
+        )
+        cancellations.append(json.dumps(event))
+    assert len(cancellations) >= 2
+    stored_after_cancel = (
+        "SELECT count(*) FROM core.fct_daily_subscription_snapshot WHERE date_day > ?"
+    )
+    assert query(db, stored_after_cancel, [date(2024, 8, 20)])[0][0] > 0
+    deliver(
+        landing,
+        "billing/events/date=2024-08-31/billing_events_20240831T001000Z_000.jsonl",
+        cancellations,
+        "2024-08-31T00:10:00Z",
+        "billing",
+    )
+    ingest(db, landing)
+    assert query(
+        db, "SELECT count(*) FROM clean.billing_events WHERE event_id LIKE 'evt_latecancel%'"
+    )[0][0] == len(cancellations)
+
+    candidates = build_and_check_reprocess_from(db, dbt_vars=GOLDEN_AS_OF)
+    assert min(candidates[SNAPSHOT].values()) == date(2024, 8, 20)
+    assert query(db, stored_after_cancel, [date(2024, 8, 20)]) == [(0,)]
+    reference = full_refresh_copy(db, tmp_path / "reference.duckdb", dbt_vars=GOLDEN_AS_OF)
+    assert_same_marts(db, reference)
+
+
+def test_retraction_reprocesses_and_matches_full_refresh(requires_dbt, tmp_path) -> None:
+    """H4: a retracted CLEAN event leaves CLEAN, and both daily facts recompute its day."""
+    db = tmp_path / "w.duckdb"
+    ingest(db, GOLDEN_LANDING)
+    build(db, dbt_vars=GOLDEN_AS_OF)
+    usage_event = "use_g000000000000003"  # the only usage of cus_g00003 on 2024-08-20
+    usage_row = (
+        "SELECT count(*) FROM core.fct_daily_account_usage "
+        "WHERE customer_id = 'cus_g00003' AND date_day = DATE '2024-08-20'"
+    )
+    assert query(db, usage_row) == [(1,)]
+    billing_event, occurred_at = query(
+        db,
+        "SELECT event_id, occurred_at FROM clean.billing_events WHERE entity_id = 'sub_g01001' "
+        "ORDER BY occurred_at DESC, event_id DESC LIMIT 1",
+    )[0]
+    conn = connect(db)
+    try:
+        retract_event(
+            conn, BILLING_CDC, billing_event, reason="test: sent in error", retracted_by="e2e"
+        )
+        retract_event(conn, USAGE_CDC, usage_event, reason="test: bot", retracted_by="e2e")
+    finally:
+        conn.close()
+
+    candidates = build_and_check_reprocess_from(db, dbt_vars=GOLDEN_AS_OF)
+    assert min(candidates[SNAPSHOT].values()) == occurred_at.date()
+    assert min(candidates[USAGE].values()) == date(2024, 8, 20)
+    assert query(db, usage_row) == [(0,)]
+    reference = full_refresh_copy(db, tmp_path / "reference.duckdb", dbt_vars=GOLDEN_AS_OF)
+    assert_same_marts(db, reference)
+
+
+def _genuine_subscription_line(dataset: Dataset) -> tuple[str, int, str]:
+    """(file, 1-based line, line) of an active subscription.created delivered exactly once."""
+    anomaly_events = {a["event_id"] for a in dataset.anomalies}
+    anomaly_files = {a["file"] for a in dataset.anomalies}
+    seen: dict[str, int] = {}
+    found: list[tuple[str, int, str]] = []
+    for path in sorted({str(e["path"]) for e in dataset.manifest}):
+        if not path.startswith("billing/"):
+            continue
+        for number, line in enumerate((dataset.landing / path).read_text().splitlines(), 1):
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            seen[event["event_id"]] = seen.get(event["event_id"], 0) + 1
+            if (
+                event["event_type"] == "subscription.created"
+                and event["data"]["object"]["status"] == "active"
+                and event["event_id"] not in anomaly_events
+                and path not in anomaly_files
+            ):
+                found.append((path, number, line))
+    once = [f for f in found if seen[json.loads(f[2])["event_id"]] == 1]
+    assert once, "no genuine subscription.created delivered once"
+    return once[0]
+
+
+def test_replay_of_a_corrected_event_restores_truth(tiny, full_build, tmp_path) -> None:
+    """H3/M5: a genuine event is quarantined, marts diverge, the corrected line is replayed."""
+    landing = tiny.copy_landing(tmp_path / "landing")
+    path, number, original = _genuine_subscription_line(tiny)
+    lines = (landing / path).read_text().splitlines()
+    corrupted = json.loads(original)
+    corrupted["data"]["object"]["items"][0]["quantity"] = 0
+    lines[number - 1] = json.dumps(corrupted)
+    (landing / path).write_text("".join(line + "\n" for line in lines))
+    db = tmp_path / "w.duckdb"
+    ingest(db, landing)
+    try:
+        build(db)
+    except PipelineError as exc:
+        assert "TRANSFORM_FAILED" in str(exc)
+    else:
+        assert not verify_against_truth(db, tiny.truth).ok, "a lost event must not verify"
+
+    export = tmp_path / "quarantine.jsonl"
+    conn = connect(db)
+    try:
+        export_quarantine(conn, BILLING_CDC, export)
+        entries = [json.loads(line) for line in export.read_text().splitlines()]
+        entry = next(e for e in entries if e["event_id"] == corrupted["event_id"])
+        assert (entry["source_file"], entry["source_file_row_number"]) == (path, number)
+        entry["raw_line"] = original
+        export.write_text(json.dumps(entry) + "\n")
+        result = replay_quarantine(conn, BILLING_CDC, read_corrections(export))
+        assert result.replayed == 1
+        cdc = run_cdc(conn, BILLING_CDC)
+        assert cdc.rows_inserted == 1
+    finally:
+        conn.close()
+    build(db)
+    assert_matches_truth(db, tiny.truth)
+    assert_same_marts(db, full_build)
+
+
+def test_force_reload_keeps_dbt_green(full_build, tiny, tmp_path) -> None:
+    """H3: FORCE re-reads every file into a new batch; identity-keyed accounting stays green."""
+    db = tmp_path / "w.duckdb"
+    shutil.copy(full_build, db)
+    conn = connect(db)
+    try:
+        load_landing(conn, tiny.landing, force=True)
+        billing = run_cdc(conn, BILLING_CDC)
+        run_cdc(conn, USAGE_CDC)
+    finally:
+        conn.close()
+    assert billing.rows_inserted == 0
+    build(db)
+    assert_same_marts(db, full_build)
+    assert_matches_truth(db, tiny.truth)
+
+
+def test_historical_as_of_date_builds(full_ingest, tiny, tmp_path) -> None:
+    """M2: one as_of_date bounds every fact; a mid-window rebuild passes all dbt tests."""
+    as_of = parse_utc(str(tiny.manifest[len(tiny.manifest) // 2]["delivered_at"])).date()
+    db = tmp_path / "w.duckdb"
+    shutil.copy(full_ingest, db)
+    build(db, dbt_vars={"as_of_date": as_of.isoformat()})
+    for table, column in (
+        ("core.fct_invoices", "invoice_date"),
+        ("core.fct_payments", "attempted_at"),
+        ("core.fct_daily_subscription_snapshot", "date_day"),
+        ("marts.mart_mrr_monthly", "month_start"),
+    ):
+        latest = query(db, f"SELECT max(CAST({column} AS DATE)) FROM {table}")[0][0]
+        assert latest is not None and latest <= as_of, (table, latest, as_of)

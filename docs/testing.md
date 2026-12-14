@@ -7,10 +7,10 @@ and to keep everything that needs Snowflake small, explicit and repeatable.
 
 | Layer | What it proves | Where | Runs in CI | Needs credentials |
 |-------|----------------|-------|-----------|-------------------|
-| Unit (Python) | generator determinism and business invariants, contract validation, COPY/stream simulation semantics, verifier logic | `tests/unit/` | yes | no |
+| Unit (Python) | generator determinism and business invariants, contract validation and gate/contract parity, COPY/stream simulation semantics, replay and retraction, verifier logic | `tests/unit/` | yes | no |
 | Golden scenarios | transformation logic against results calculated by hand | `tests/golden/`, `tests/e2e` (`-k golden`) | yes | no |
-| dbt data tests | keys, grains, relationships, SCD2 interval integrity, financial identities | `dbt/models/**/*.yml`, `dbt/tests/` | yes (DuckDB) | no |
-| dbt unit tests | movement classification and discount window rules on mocked inputs | `dbt/models/intermediate/*.yml` | yes (DuckDB) | no |
+| dbt data tests | keys, grains, relationships, SCD2 interval integrity, RAW line accounting; identity tests as regression guards | `dbt/models/**/*.yml`, `dbt/tests/` | yes (DuckDB) | no |
+| dbt unit tests | movement classification, discount window rules, revenue recognition on cancellation, on mocked inputs | `dbt/models/intermediate/*.yml`, `dbt/models/marts/_marts.yml` | yes (DuckDB) | no |
 | End-to-end | generated data through load, CDC and dbt equals ground truth; incremental equals full refresh; failure scenarios | `tests/e2e/` (marker `e2e`) | yes | no |
 | Infrastructure | Terraform validity and policy assertions with mock providers; SQL parses in the Snowflake dialect | `terraform/**/tests`, `snowflake/.sqlfluff` | yes | no |
 | Secret scanning | no credentials in the tree or history | `.gitleaks.toml` | yes | no |
@@ -32,18 +32,52 @@ Financial results are checked against sources that do not share code with the db
    and must reproduce the truth exactly, so a mismatch in the e2e test points at the pipeline,
    not at the generator.
 
-`srp verify-local` compares customer month-end MRR per customer-month (tolerance 1e-6 USD,
-both sides round to 6 decimals), MRR movements, payment attempt counts and monthly cash
-(tolerance 0.01 USD per month: dbt rounds each converted transaction to 6 decimals, the truth
-sums unrounded values).
+`srp verify-local` recomputes MRR, movements, retention (cohort, monthly and trailing
+12 months), payment failure rate and cash from the truth files in plain Python; checks and
+tolerances are listed in [metrics.md](metrics.md#verification). A check that cannot run
+fails instead of passing silently.
+
+The singular dbt identity tests (movement bridge, movements sum to closing, opening equals
+previous closing) hold by construction because movements are derived from closing and
+opening. They are kept as cheap regression guards (NULLs, missing months, refactoring
+mistakes); they are not evidence that a formula is right. That evidence comes from the
+oracles above.
+
+## Contract gate parity
+
+`tests/unit/contracts/test_contract_parity.py` mutates one field per rule of the gate table
+(spec 3.2) and requires both the local CDC gate (`srp.local.contract`) and `srp contracts`
+(JSON Schemas in `contracts/` plus the cross-field rules JSON Schema cannot express:
+equal item intervals, period order, discount end after start) to reject it. JSON Schema
+"integer" is narrowed to integer literals, as in the gate.
 
 ## Incremental correctness
 
-`test_incremental_cutoffs_equal_full_build_and_truth` loads deliveries in three cut-offs (each
-later cut-off contains late files and corrections for earlier periods), runs dbt
-incrementally after each, and asserts that every core and mart table equals a full refresh
-and the ground truth. A longer manual run (52 cut-offs of 15 days on the tiny profile) gave
-identical results except the watermark columns, which differ by design.
+Every incremental e2e step must equal a full refresh, and the date each daily fact starts
+from must equal the earliest changed date:
+
+- `build_and_check_reprocess_from` parses the `incremental_reprocess_from(...) = <date>` log
+  line of each fact and compares it with the minimum of the candidates of spec 4.1,
+  recomputed from warehouse rows (rows loaded after the stored watermarks, day after the last
+  stored day, `as_of_date - lookback`). The local safety margin is 0, so the margin cannot
+  mask a missed change.
+- `test_late_subscription_changes_and_corrections` stops before the late file with the largest
+  lag and requires its subscription date to be the strict minimum, then loads the rest and
+  compares with the full build and truth.
+- `test_late_cancellation_empties_trailing_days` (golden data, fixed `as_of_date`) cancels
+  every active subscription late so trailing days become empty; the incremental result must
+  equal a full refresh and start at the cancellation date.
+- `test_retraction_reprocesses_and_matches_full_refresh` retracts one billing and one usage
+  event and checks both facts.
+- Mutation check (run manually 2026-12-15): removing the subscription-events change source
+  from `dbt/macros/change_sources.sql` made `test_late_subscription_changes_and_corrections`
+  and `test_late_cancellation_empties_trailing_days` fail (logged date later than expected);
+  restoring it made them pass.
+
+Replay and backfill: `test_replay_of_a_corrected_event_restores_truth` corrupts a genuine
+event, shows the marts diverge from truth, replays the corrected line and requires a green
+build that matches truth; `test_force_reload_keeps_dbt_green` reloads every file with FORCE.
+`test_historical_as_of_date_builds` rebuilds with a mid-window `as_of_date`.
 
 ## Running the tests
 
@@ -66,8 +100,8 @@ make tf-test     # Terraform tests with mock providers
 ## What the local tests cannot prove
 
 The DuckDB simulation reproduces documented Snowflake semantics but is not Snowflake. The
-following are verified only by running against an account: COPY load metadata and
-`SKIP_FILE` behaviour, stream offsets and staleness, task graphs and retries, Snowpipe,
+following are verified only by running against an account: COPY load metadata,
+`ABORT_STATEMENT` with the per-file fallback, Snowpipe `SKIP_FILE` on a table with streams, stream offsets and staleness, task graphs and retries, Snowpipe,
 schema evolution on the real table, grants and managed access, masking and row access
 policies, Time Travel, cloning and UNDROP, dynamic table refresh, query performance and cost.
 They are listed with their scripts in [cloud-execution-plan.md](cloud-execution-plan.md).

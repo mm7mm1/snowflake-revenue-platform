@@ -1,5 +1,6 @@
 """`srp` subcommands for the local simulation: load-local, cdc-local, run-local,
-replay-quarantine, reset-local. Every command states that it is a local simulation."""
+replay-quarantine, retract-event, reset-local. Every command states that it is a local
+simulation."""
 
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ from srp.local.cdc import (
     recover_stale_stream,
     replay_quarantine,
     resolve_cdc_source,
+    retract_event,
     run_cdc,
 )
 from srp.local.db import connect
@@ -35,6 +37,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     load.add_argument(
         "--source", action="append", choices=["billing", "usage", "crm", "fx"], help="repeatable"
     )
+    _add_allow_partial(load)
     load.set_defaults(func=cmd_load)
 
     cdc = subparsers.add_parser("cdc-local", help="LOCAL SIMULATION of stream + task CDC")
@@ -63,6 +66,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     run.add_argument("--dbt-project-dir", type=Path, default=Path("dbt"))
     run.add_argument("--dbt-profiles-dir", type=Path, default=Path("dbt"))
     run.add_argument("--dbt-target", default="local")
+    _add_allow_partial(run)
     run.set_defaults(func=cmd_run)
 
     replay = subparsers.add_parser(
@@ -78,6 +82,17 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     replay.add_argument("--no-cdc", action="store_true", help="do not run CDC after replay")
     replay.set_defaults(func=cmd_replay)
 
+    retract = subparsers.add_parser(
+        "retract-event",
+        help="LOCAL SIMULATION of OPS.SP_RETRACT_EVENT: move a CLEAN event to quarantine",
+    )
+    _add_db(retract)
+    retract.add_argument("--source", choices=["billing", "usage"], required=True)
+    retract.add_argument("--event-id", required=True)
+    retract.add_argument("--reason", required=True, help="why the event is wrong")
+    retract.add_argument("--retracted-by", default="local-operator", help="operator or ticket")
+    retract.set_defaults(func=cmd_retract)
+
     reset = subparsers.add_parser("reset-local", help="LOCAL SIMULATION: delete the DuckDB file")
     _add_db(reset)
     reset.set_defaults(func=cmd_reset)
@@ -89,6 +104,14 @@ def _add_db(parser: argparse.ArgumentParser) -> None:
         type=Path,
         default=None,
         help="DuckDB file (default: $SRP_DUCKDB_PATH or data/local/warehouse.duckdb)",
+    )
+
+
+def _add_allow_partial(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="exit 0 (and, for run-local, continue to dbt) when a load batch is PARTIAL",
     )
 
 
@@ -121,6 +144,27 @@ def _print_load(result: LoadResult) -> None:
         print(f"[srp] ignored {len(result.ignored_paths)} manifest entries outside known sources")
 
 
+def _incomplete_load(result: LoadResult, allow_partial: bool) -> PipelineError | None:
+    """A PARTIAL or FAILED batch means marts would be built without some delivered data."""
+    if allow_partial or not result.has_failures:
+        return None
+    failed = [
+        f"{batch.source}:{f.path}"
+        for batch in result.batches
+        if batch.status in ("PARTIAL", "FAILED")
+        for f in batch.files
+        if f.status == "LOAD_FAILED"
+    ]
+    statuses = ", ".join(
+        f"{b.source} {b.status}" for b in result.batches if b.status != "SUCCEEDED"
+    )
+    return PipelineError(
+        "LOAD_FAILED",
+        f"incomplete load ({statuses}); failed files: {', '.join(failed) or 'none listed'}. "
+        "Fix or restore them, or rerun with --allow-partial to accept the gap.",
+    )
+
+
 def cmd_load(args: argparse.Namespace) -> int:
     _banner()
     sources = [resolve_source(s) for s in args.source] if args.source else None
@@ -134,7 +178,8 @@ def cmd_load(args: argparse.Namespace) -> int:
     finally:
         conn.close()
     _print_load(result)
-    return 0
+    incomplete = _incomplete_load(result, args.allow_partial)
+    return _fail(incomplete) if incomplete is not None else 0
 
 
 def cmd_cdc(args: argparse.Namespace) -> int:
@@ -172,12 +217,17 @@ def cmd_run(args: argparse.Namespace) -> int:
                 print(f"[srp] removed stale warehouse {', '.join(map(str, removed))}")
         conn = connect(db_path)
         try:
-            _print_load(load_landing(conn, args.landing, until=args.until))
+            loaded = load_landing(conn, args.landing, until=args.until)
+            _print_load(loaded)
+            # CDC still runs so the delivered rows are not stranded in RAW; dbt does not.
             for spec in CDC_SOURCES:
                 print(f"[srp] cdc {run_cdc(conn, spec).summary()}")
         finally:
             # dbt opens the same file; DuckDB allows one writing process.
             conn.close()
+        incomplete = _incomplete_load(loaded, args.allow_partial)
+        if incomplete is not None:
+            raise incomplete
         if args.skip_dbt:
             return 0
         run_dbt(
@@ -219,6 +269,26 @@ def cmd_replay(args: argparse.Namespace) -> int:
         return _fail(exc)
     finally:
         conn.close()
+    return 0
+
+
+def cmd_retract(args: argparse.Namespace) -> int:
+    _banner()
+    conn = connect(_db(args))
+    try:
+        result = retract_event(
+            conn,
+            resolve_cdc_source(args.source),
+            args.event_id,
+            reason=args.reason,
+            retracted_by=args.retracted_by,
+        )
+    except ValueError as exc:
+        print(f"[srp] FAILED {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    print(f"[srp] {result.summary()}")
     return 0
 
 

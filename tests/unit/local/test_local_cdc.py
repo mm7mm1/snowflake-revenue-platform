@@ -12,9 +12,11 @@ from srp.local.cdc import (
     USAGE_CDC,
     Correction,
     export_quarantine,
+    quarantine_id,
     read_corrections,
     recover_stale_stream,
     replay_quarantine,
+    retract_event,
     run_cdc,
 )
 from srp.local.db import connect
@@ -217,48 +219,135 @@ def test_replay_quarantine_is_idempotent(warehouse, fixture_landing, tmp_path) -
     assert export_quarantine(warehouse, BILLING_CDC, export) == 3
 
     entries = [json.loads(line) for line in export.read_text().splitlines()]
+    kept = []
     for entry in entries:
         if entry["error_code"] == "CONTRACT_VIOLATION":
             event = json.loads(entry["raw_line"])
             event["data"]["object"]["items"][0]["quantity"] = 3
             entry["raw_line"] = json.dumps(event)
+            kept.append(entry)
         elif entry["error_code"] == "INVALID_JSON":
-            entry["raw_line"] = None  # truncated copy of an event that exists: discard
-    export.write_text("".join(json.dumps(e) + "\n" for e in entries))
-    corrections = [c for c in read_corrections(export) if c.error_code != "PAYLOAD_CONFLICT"]
+            entry["raw_line"] = None  # truncated copy of an event that exists: dismiss
+            kept.append(entry)
+    export.write_text("".join(json.dumps(e) + "\n" for e in kept))
+    corrections = read_corrections(export)
 
     result = replay_quarantine(warehouse, BILLING_CDC, corrections)
-    assert (result.replayed, result.discarded, result.not_pending) == (1, 1, 0)
+    assert (result.replayed, result.dismissed, result.not_pending) == (1, 1, 0)
     assert result.batch_id is not None and result.batch_id.startswith("replay-")
     cdc = run_cdc(warehouse, BILLING_CDC)
     assert (cdc.rows_read, cdc.rows_inserted) == (1, 1)
     after_first = snapshot(warehouse)
 
     again = replay_quarantine(warehouse, BILLING_CDC, corrections)
-    assert (again.replayed, again.discarded, again.not_pending) == (0, 0, 2)
+    assert (again.replayed, again.dismissed, again.not_pending) == (0, 0, 2)
     assert run_cdc(warehouse, BILLING_CDC).cdc_batch_id is None
     assert snapshot(warehouse) == after_first
 
+    violation = next(e for e in kept if e["error_code"] == "CONTRACT_VIOLATION")
     replayed = warehouse.execute(
-        "SELECT c._source_file, c._source_file_row_number, r._load_batch_id "
-        "FROM clean.billing_events c JOIN raw.billing_events r "
-        "ON r._ingested_at = c._ingested_at AND r._source_file = c._source_file "
+        "SELECT c._load_batch_id, c._source_file, c._source_file_row_number, "
+        "r._replay_of_quarantine_id FROM clean.billing_events c JOIN raw.billing_events r "
+        "USING (_load_batch_id, _source_file, _source_file_row_number) "
         "WHERE c.event_id = 'evt_0000000000000004'"
     ).fetchone()
-    assert replayed == (FIRST_FILE, 5, result.batch_id)
+    assert replayed == (result.batch_id, FIRST_FILE, 5, violation["quarantine_id"])
     resolutions = warehouse.execute(
         "SELECT error_code, resolution FROM quarantine.billing_events_rejected "
         "WHERE resolved_at IS NOT NULL ORDER BY error_code"
     ).fetchall()
-    assert resolutions == [
-        ("CONTRACT_VIOLATION", f"REPLAYED as {result.batch_id}"),
-        ("INVALID_JSON", "DISCARDED"),
-    ]
+    assert resolutions == [("CONTRACT_VIOLATION", "REPLAYED"), ("INVALID_JSON", "DISMISSED")]
 
 
 def test_replay_of_unknown_row_changes_nothing(warehouse, fixture_landing) -> None:
     load_and_cdc(warehouse, fixture_landing)
-    result = replay_quarantine(
-        warehouse, BILLING_CDC, [Correction("INVALID_JSON", "load-x", "nope.jsonl", 1, "{}")]
-    )
+    result = replay_quarantine(warehouse, BILLING_CDC, [Correction("not-a-quarantine-id", "{}")])
     assert (result.batch_id, result.replayed, result.not_pending) == (None, 0, 1)
+
+
+def test_quarantine_id_is_the_raw_row_identity(warehouse, fixture_landing) -> None:
+    """FORCE creates new RAW rows (new batch) and so new records; recovery creates none."""
+    load_and_cdc(warehouse, fixture_landing)
+    load_landing(warehouse, fixture_landing, force=True)
+    forced = run_cdc(warehouse, BILLING_CDC)
+    count = "SELECT count(*) FROM quarantine.billing_events_rejected"
+    before_recovery = warehouse.execute(count).fetchone()[0]
+    recovery = recover_stale_stream(warehouse, BILLING_CDC)
+
+    rows = warehouse.execute(
+        "SELECT quarantine_id, _load_batch_id, _source_file, _source_file_row_number, error_code "
+        "FROM quarantine.billing_events_rejected"
+    ).fetchall()
+    assert [r[0] for r in rows] == [quarantine_id(*r[1:]) for r in rows]
+    assert len(rows) == before_recovery == 3 + forced.rows_quarantined
+    assert recovery.rows_quarantined == len(rows)  # re-detected, not re-inserted
+    assert len({r[1] for r in rows}) == 2
+    assert forced.rows_inserted == 0
+
+
+def test_payload_conflict_does_not_depend_on_batching(tmp_path, landing, make) -> None:
+    """CLEAN holds copy B; a later delivery [A, B] yields one conflict however it is batched."""
+    copy_a = make.billing_event("evt_1", "price.created", "price_x", make.price_obj(4900))
+    copy_b = make.billing_event("evt_1", "price.created", "price_x", make.price_obj(5900))
+    landing.add(FIRST_FILE, [copy_b], "2024-03-01T11:00:00Z")
+    landing.add(LATE_FILE, [copy_a], "2024-03-05T08:00:00Z")
+    landing.add(
+        "billing/events/date=2024-03-06/billing_events_20240306T090000Z_001.jsonl",
+        [copy_b],
+        "2024-03-06T08:00:00Z",
+    )
+    outcomes = []
+    for cutoffs in (
+        [None],
+        ["2024-03-01T23:00:00Z", None],
+        ["2024-03-01T23:00:00Z", "2024-03-05T23:00:00Z", None],
+    ):
+        conn = connect(tmp_path / f"b{len(cutoffs)}.duckdb")
+        for cutoff in cutoffs:
+            load_and_cdc(conn, landing.root, until=parse_utc(cutoff) if cutoff else None)
+        outcomes.append(
+            (
+                conn.execute("SELECT payload_hash FROM clean.billing_events").fetchall(),
+                conn.execute(
+                    "SELECT error_code, _source_file FROM quarantine.billing_events_rejected"
+                ).fetchall(),
+                conn.execute("SELECT sum(rows_duplicate) FROM ops.cdc_runs").fetchone(),
+            )
+        )
+        conn.close()
+    assert outcomes[1] == outcomes[2]
+    assert outcomes[1][1] == [("PAYLOAD_CONFLICT", LATE_FILE)]
+    assert outcomes[1][2] == (1,)
+
+
+def test_retract_event_moves_the_clean_row_and_blocks_redelivery(warehouse, landing, make):
+    event = make.billing_event("evt_1", "price.created", "price_x", make.price_obj())
+    landing.add(FIRST_FILE, [event], "2024-03-01T11:00:00Z")
+    load_and_cdc(warehouse, landing.root)
+
+    result = retract_event(
+        warehouse, BILLING_CDC, "evt_1", reason="wrong price", retracted_by="ticket-1"
+    )
+    assert not result.already_retracted
+    assert warehouse.execute("SELECT count(*) FROM clean.billing_events").fetchone()[0] == 0
+    quarantined = warehouse.execute(
+        "SELECT error_code, resolution, raw_line, _source_file, _source_file_row_number "
+        "FROM quarantine.billing_events_rejected"
+    ).fetchall()
+    assert quarantined == [("RETRACTED", "DISMISSED", event, FIRST_FILE, 1)]
+    logged = warehouse.execute(
+        "SELECT event_id, source, reason, retracted_by FROM ops.event_retractions"
+    ).fetchall()
+    assert logged == [("evt_1", "billing_events", "wrong price", "ticket-1")]
+    again = retract_event(warehouse, BILLING_CDC, "evt_1", reason="x", retracted_by="y")
+    assert again.already_retracted
+
+    landing.add(LATE_FILE, [event], "2024-03-05T08:00:00Z")
+    load_and_cdc(warehouse, landing.root)
+    assert warehouse.execute("SELECT count(*) FROM clean.billing_events").fetchone()[0] == 0
+    codes = warehouse.execute(
+        "SELECT error_code, _source_file FROM quarantine.billing_events_rejected ORDER BY 2"
+    ).fetchall()
+    assert codes == [("RETRACTED", FIRST_FILE), ("RETRACTED", LATE_FILE)]
+    with pytest.raises(ValueError, match=r"not in clean\.billing_events"):
+        retract_event(warehouse, BILLING_CDC, "evt_unknown", reason="x", retracted_by="y")

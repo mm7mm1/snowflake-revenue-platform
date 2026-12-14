@@ -1,8 +1,10 @@
--- One row per effective subscription event with what changed versus the previous state.
+{%- set as_of_date = get_as_of_date() -%}
+-- One row per effective subscription event up to as_of_date with what changed versus the previous state.
 -- MRR before/after is contracted MRR (constant currency) valued at the event instant, so
 -- a discount that expired between two events does not show up as part of this change.
 with versions as (
     select * from {{ ref('int_subscription_versions') }}
+    where valid_from < {{ day_end_exclusive(date_literal(as_of_date)) }}
 ),
 
 with_previous as (

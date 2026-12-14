@@ -339,3 +339,49 @@ models:
         description: "amount_remaining at the latest published spot rate (operational prioritisation, not reporting)."
       - name: state_as_of
         description: "occurred_at of the invoice event that set the current state."
+
+unit_tests:
+  - name: test_recognition_stops_at_immediate_cancellation
+    description: >
+      Golden scenario g06 (review M1): annual line of 980.00 for 2024-01-10 to 2025-01-10
+      (366 days), canceled immediately on 2024-05-10, 656.01 refunded as subscription_canceled.
+      January to April recognize served days only; May recognizes its 9 served days plus the
+      unserved remainder net of the refund (656.010929 - 656.01); nothing after May. The
+      months add up to total - refund = 323.99.
+    model: mart_revenue_summary_monthly
+    overrides:
+      vars:
+        as_of_date: "2024-06-30"
+    given:
+      - input: ref('int_customer_month_end_mrr')
+        rows:
+          - {month_start: 2024-01-01, valuation_date: 2024-01-31}
+          - {month_start: 2024-02-01, valuation_date: 2024-02-29}
+          - {month_start: 2024-03-01, valuation_date: 2024-03-31}
+          - {month_start: 2024-04-01, valuation_date: 2024-04-30}
+          - {month_start: 2024-05-01, valuation_date: 2024-05-31}
+          - {month_start: 2024-06-01, valuation_date: 2024-06-30}
+      - input: ref('mart_mrr_monthly')
+        rows: []
+      - input: ref('fct_invoices')
+        rows: []
+      - input: ref('fct_payments')
+        rows: []
+      - input: ref('fct_refunds')
+        rows:
+          - {invoice_id: in_g06, amount_minor: 65601, amount_usd: 656.01, reason: subscription_canceled, refunded_at: "2024-05-10 00:01:00"}
+      - input: ref('int_subscription_versions')
+        rows:
+          - {subscription_id: sub_g06, status: active, valid_from: "2024-01-10 00:00:00", valid_to: "2024-05-10 00:00:00", ended_at: null}
+          - {subscription_id: sub_g06, status: canceled, valid_from: "2024-05-10 00:00:00", valid_to: null, ended_at: "2024-05-10 00:00:00"}
+      - input: ref('fct_invoice_lines')
+        rows:
+          - {invoice_id: in_g06, subscription_id: sub_g06, invoice_status: paid, net_amount_minor: 98000, fx_rate_to_usd: 1, period_start: "2024-01-10 00:00:00", period_end: "2025-01-10 00:00:00"}
+    expect:
+      rows:
+        - {month_start: 2024-01-01, recognized_revenue_usd: 58.907104}
+        - {month_start: 2024-02-01, recognized_revenue_usd: 77.650273}
+        - {month_start: 2024-03-01, recognized_revenue_usd: 83.005464}
+        - {month_start: 2024-04-01, recognized_revenue_usd: 80.327869}
+        - {month_start: 2024-05-01, recognized_revenue_usd: 24.099290}
+        - {month_start: 2024-06-01, recognized_revenue_usd: 0}

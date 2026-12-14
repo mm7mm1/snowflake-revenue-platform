@@ -102,8 +102,15 @@ def test_same_content_under_new_name_is_loaded(warehouse, landing, make) -> None
 def test_force_reloads_registered_files(warehouse, fixture_landing: Path) -> None:
     load_landing(warehouse, fixture_landing, sources=[BILLING])
     load_landing(warehouse, fixture_landing, sources=[BILLING], force=True)
-    # 14 rows from 5 deliveries; FORCE also reloads the re-delivered file name.
-    assert count(warehouse, "SELECT count(*) FROM raw.billing_events") == 14 + 19
+    # FORCE reloads every path once; a name delivered twice is one stage object, so loading
+    # it twice into one batch would duplicate the RAW row identity (batch, file, row).
+    assert count(warehouse, "SELECT count(*) FROM raw.billing_events") == 14 + 14
+    identities = count(
+        warehouse,
+        "SELECT count(DISTINCT (_load_batch_id, _source_file, _source_file_row_number)) "
+        "FROM raw.billing_events",
+    )
+    assert identities == 28
 
 
 def test_invalid_utf8_file_fails_alone_and_is_retried(warehouse, landing, make) -> None:

@@ -4,20 +4,22 @@ Rules 1-6 as implemented here:
 1. New RAW rows are those with `_raw_seq` above the offset in `ops.cdc_offsets` (the
    append-only stream offset in Snowflake).
 2. `try_parse_json` (TRY_PARSE_JSON equivalent); failures -> quarantine `INVALID_JSON`.
-3. Contract validation (`srp.local.contract`) -> quarantine `CONTRACT_VIOLATION`.
+3. Contract gate (`srp.local.contract`) -> quarantine `CONTRACT_VIOLATION` with the first
+   failed rule as detail.
 4. Within the batch the first copy per `event_id` ordered by
-   (`_ingested_at`, `_source_file`, `_source_file_row_number`) is kept. A later copy with an
-   identical payload hash is a duplicate; a later copy with a different hash is quarantined
-   as `PAYLOAD_CONFLICT`, exactly as it would be had it arrived in a later batch, so the
-   result does not depend on how deliveries are batched.
-5. `MERGE` into CLEAN on `event_id`, insert only. Matched with a different payload hash ->
-   `PAYLOAD_CONFLICT`.
+   (`_ingested_at`, `_source_file`, `_source_file_row_number`) is kept.
+5. Insert-only `MERGE` into CLEAN on `event_id`. Every copy of an event_id is compared with
+   one reference hash: the CLEAN copy when there is one, otherwise the first copy of the
+   batch. Equal -> duplicate, different -> `PAYLOAD_CONFLICT`. Using a single reference makes
+   the outcome independent of how deliveries are batched.
 6. CLEAN, QUARANTINE, the `ops.cdc_runs` row and the offset commit in one DuckDB
    transaction. Any failure rolls all of it back (a FAILED run row is written afterwards).
 
-Quarantine inserts are keyed by (error_code, _load_batch_id, _source_file,
-_source_file_row_number), so reprocessing from offset 0 (stale-stream recovery) is
-idempotent.
+RAW row identity is (`_load_batch_id`, `_source_file`, `_source_file_row_number`); CLEAN and
+QUARANTINE carry all three. Quarantine records are keyed by `quarantine_id` = sha256 of
+identity + error code, so reprocessing from offset 0 (stale-stream recovery) is idempotent.
+Copies of an event retracted by an operator (`retract_event`) are quarantined as `RETRACTED`
+so a redelivery cannot bring the event back.
 """
 
 from __future__ import annotations
@@ -53,7 +55,6 @@ class CdcSource:
     # (column, DuckDB type) taken from the top level of the parsed event, in CLEAN order.
     fields: tuple[tuple[str, str], ...]
     validate: Callable[[Any], list[str]]
-    keeps_row_number: bool
 
     @property
     def raw_table(self) -> str:
@@ -82,7 +83,6 @@ BILLING_CDC: Final = CdcSource(
         ("supersedes_event_id", "VARCHAR"),
     ),
     validate_billing_event,
-    keeps_row_number=True,
 )
 USAGE_CDC: Final = CdcSource(
     "product_usage_events",
@@ -95,7 +95,6 @@ USAGE_CDC: Final = CdcSource(
         ("user_id", "VARCHAR"),
     ),
     validate_usage_event,
-    keeps_row_number=False,
 )
 CDC_SOURCES: Final[tuple[CdcSource, ...]] = (BILLING_CDC, USAGE_CDC)
 _ALIASES: Final[dict[str, CdcSource]] = {
@@ -242,33 +241,37 @@ def _process(
     processed_at = next_timestamp(
         max_timestamp(conn, f"SELECT max(_cdc_processed_at) FROM {spec.clean_table}")  # noqa: S608
     )
-    candidates, rejects, duplicates_in_batch = _classify(spec, raw_rows)
+    valid, rejects = _parse_and_validate(spec, raw_rows)
+    event_ids = sorted({row.event_id for row in valid})
+    clean_copies = {
+        str(r[0]): (str(r[1]), str(r[2]))
+        for r in conn.execute(
+            f"""
+            SELECT event_id, payload_hash, _source_file FROM {spec.clean_table}
+            WHERE event_id IN (SELECT unnest($ids))
+            """,  # noqa: S608
+            {"ids": event_ids},
+        ).fetchall()
+    }
+    retracted = {
+        str(r[0])
+        for r in conn.execute(
+            "SELECT event_id FROM ops.event_retractions "
+            "WHERE source = $source AND event_id IN (SELECT unnest($ids))",
+            {"source": spec.name, "ids": event_ids},
+        ).fetchall()
+    }
+    candidates, more_rejects, rows_duplicate = _deduplicate(valid, clean_copies, retracted)
+    rejects.extend(more_rejects)
     _stage_candidates(conn, spec, candidates)
 
-    matched = conn.execute(
-        f"""
-        SELECT c.event_id, c.payload_hash = t.payload_hash AS same_payload, t._source_file
-        FROM cdc_candidates c JOIN {spec.clean_table} t ON t.event_id = c.event_id
-        """  # noqa: S608
-    ).fetchall()
-    duplicates_vs_clean = sum(1 for m in matched if m[1])
-    conflicts = {str(m[0]): str(m[2]) for m in matched if not m[1]}
-    for candidate in candidates:
-        clean_file = conflicts.get(candidate.event_id)
-        if clean_file is not None:
-            detail = f"payload hash differs from the CLEAN copy loaded from {clean_file}"
-            rejects.append(_Reject(candidate.row, "PAYLOAD_CONFLICT", detail, candidate.event_id))
-
     clean_columns = [name for name, _ in spec.fields]
-    lineage = (
-        ["_source_file", "_source_file_row_number"] if spec.keeps_row_number else ["_source_file"]
-    )
+    lineage = ["_load_batch_id", "_source_file", "_source_file_row_number", "_ingested_at"]
     insert_columns = [
         *clean_columns,
         "payload",
         "payload_hash",
         *lineage,
-        "_ingested_at",
         "_cdc_batch_id",
         "_cdc_processed_at",
     ]
@@ -277,10 +280,11 @@ def _process(
         "CAST(c.raw_line AS JSON)",
         "c.payload_hash",
         *(f"c.{name}" for name in lineage),
-        "c._ingested_at",
         "$batch_id",
         "$processed_at",
     ]
+    # Candidates were already checked against CLEAN, so MATCHED cannot occur; the MERGE keeps
+    # the statement identical in shape to the Snowflake procedure (insert-only, never update).
     conn.execute(
         f"""
         MERGE INTO {spec.clean_table} AS t USING cdc_candidates AS c ON t.event_id = c.event_id
@@ -289,14 +293,13 @@ def _process(
         """,  # noqa: S608
         {"batch_id": batch_id, "processed_at": processed_at},
     )
-    rows_inserted = len(candidates) - len(matched)
+    rows_inserted = len(candidates)
     _maybe_fail(fault, "after_merge")
 
     _write_quarantine(conn, spec, rejects, batch_id, processed_at)
     _maybe_fail(fault, "after_quarantine")
 
     offset_to = max(r.seq for r in raw_rows)
-    rows_duplicate = duplicates_in_batch + duplicates_vs_clean
     if len(raw_rows) != rows_inserted + rows_duplicate + len(rejects):
         raise RuntimeError("CDC accounting mismatch: read != inserted + duplicate + quarantined")
     conn.execute(
@@ -334,37 +337,62 @@ def _process(
     )
 
 
-def _classify(
+def _parse_and_validate(
     spec: CdcSource, raw_rows: list[_RawRow]
-) -> tuple[list[_Candidate], list[_Reject], int]:
-    """Apply rules 2-4. Returns first copies, rejects and the count of identical copies."""
-    first_copy: dict[str, _Candidate] = {}
+) -> tuple[list[_Candidate], list[_Reject]]:
+    """Rules 2-3. Returns the rows that passed the gate (in rule-4 order) and the rejects."""
+    valid: list[_Candidate] = []
     rejects: list[_Reject] = []
-    duplicates = 0
     for row in raw_rows:
         parsed = try_parse_json(row.raw_line)
         if parsed is INVALID_JSON:
             rejects.append(_Reject(row, "INVALID_JSON", "TRY_PARSE_JSON returned NULL", None))
             continue
         raw_id = parsed.get("event_id") if isinstance(parsed, dict) else None
-        event_id = raw_id if isinstance(raw_id, str) else None
+        event_id = raw_id if isinstance(raw_id, str) and raw_id else None
         violations = spec.validate(parsed)
         if violations or event_id is None:
-            detail = "; ".join(violations) or "missing field: event_id"
+            detail = violations[0] if violations else "missing field: event_id"
             rejects.append(_Reject(row, "CONTRACT_VIOLATION", detail, event_id))
             continue
         payload_hash = hashlib.sha256(row.raw_line.encode("utf-8")).hexdigest()
+        valid.append(_Candidate(row, event_id, payload_hash, parsed))
+    return valid, rejects
+
+
+def _deduplicate(
+    valid: list[_Candidate],
+    clean_copies: dict[str, tuple[str, str]],
+    retracted: set[str],
+) -> tuple[list[_Candidate], list[_Reject], int]:
+    """Rules 4-5: new first copies, rejects, and the count of identical copies."""
+    first_copy: dict[str, _Candidate] = {}
+    rejects: list[_Reject] = []
+    duplicates = 0
+    for candidate in valid:
+        event_id, row = candidate.event_id, candidate.row
+        if event_id in retracted:
+            detail = "event_id was retracted by an operator (ops.event_retractions)"
+            rejects.append(_Reject(row, "RETRACTED", detail, event_id))
+            continue
+        clean = clean_copies.get(event_id)
         kept = first_copy.get(event_id)
-        if kept is None:
-            first_copy[event_id] = _Candidate(row, event_id, payload_hash, parsed)
-        elif kept.payload_hash == payload_hash:
+        if clean is not None:
+            reference_hash, detail = clean[0], f"the CLEAN copy loaded from {clean[1]}"
+        elif kept is not None:
+            reference_hash = kept.payload_hash
+            detail = (
+                f"the first copy in this batch ({kept.row.source_file} row {kept.row.row_number})"
+            )
+        else:
+            first_copy[event_id] = candidate
+            continue
+        if candidate.payload_hash == reference_hash:
             duplicates += 1
         else:
-            detail = (
-                "payload hash differs from the first copy in this batch "
-                f"({kept.row.source_file} row {kept.row.row_number})"
+            rejects.append(
+                _Reject(row, "PAYLOAD_CONFLICT", f"payload hash differs from {detail}", event_id)
             )
-            rejects.append(_Reject(row, "PAYLOAD_CONFLICT", detail, event_id))
     return list(first_copy.values()), rejects, duplicates
 
 
@@ -375,8 +403,8 @@ def _stage_candidates(
     conn.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE cdc_candidates ({field_ddl}, raw_line VARCHAR,
-            payload_hash VARCHAR, _source_file VARCHAR, _source_file_row_number BIGINT,
-            _ingested_at TIMESTAMPTZ)
+            payload_hash VARCHAR, _load_batch_id VARCHAR, _source_file VARCHAR,
+            _source_file_row_number BIGINT, _ingested_at TIMESTAMPTZ)
         """
     )
     if not candidates:
@@ -386,6 +414,7 @@ def _stage_candidates(
     }
     params["raw_line"] = [c.row.raw_line for c in candidates]
     params["payload_hash"] = [c.payload_hash for c in candidates]
+    params["load_batch_id"] = [c.row.load_batch_id for c in candidates]
     params["source_file"] = [c.row.source_file for c in candidates]
     params["row_number"] = [c.row.row_number for c in candidates]
     params["ingested_at"] = [c.row.ingested_at for c in candidates]
@@ -394,13 +423,21 @@ def _stage_candidates(
     conn.execute(
         f"""
         INSERT INTO cdc_candidates
-        SELECT {casts}, raw_line, payload_hash, source_file, row_number, ingested_at
+        SELECT {casts}, raw_line, payload_hash, load_batch_id, source_file, row_number,
+            ingested_at
         FROM (SELECT {unnests}, unnest($raw_line) AS raw_line,
-                unnest($payload_hash) AS payload_hash, unnest($source_file) AS source_file,
-                unnest($row_number) AS row_number, unnest($ingested_at) AS ingested_at)
+                unnest($payload_hash) AS payload_hash, unnest($load_batch_id) AS load_batch_id,
+                unnest($source_file) AS source_file, unnest($row_number) AS row_number,
+                unnest($ingested_at) AS ingested_at)
         """,  # noqa: S608 - column names come from the fixed source spec
         params,
     )
+
+
+def quarantine_id(load_batch_id: str, source_file: str, row_number: int, error_code: str) -> str:
+    """SHA2 of the RAW row identity and error code (Snowflake: SHA2(... , 256), lower hex)."""
+    key = f"{load_batch_id}|{source_file}|{row_number}|{error_code}"
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
 def _write_quarantine(
@@ -410,33 +447,36 @@ def _write_quarantine(
     batch_id: str,
     quarantined_at: datetime,
 ) -> None:
-    if not rejects:
+    by_id = {
+        quarantine_id(r.row.load_batch_id, r.row.source_file, r.row.row_number, r.error_code): r
+        for r in rejects
+    }
+    if not by_id:
         return
     conn.execute(
         f"""
-        INSERT INTO {spec.quarantine_table} (raw_line, error_code, error_detail, event_id,
-            _source_file, _source_file_row_number, _load_batch_id, _cdc_batch_id, quarantined_at)
-        SELECT r.raw_line, r.error_code, r.error_detail, r.event_id, r.source_file, r.row_number,
-            r.load_batch_id, $batch_id, $quarantined_at
-        FROM (SELECT unnest($raw_line) AS raw_line, unnest($error_code) AS error_code,
-                unnest($error_detail) AS error_detail, unnest($event_id) AS event_id,
-                unnest($source_file) AS source_file, unnest($row_number) AS row_number,
-                unnest($load_batch_id) AS load_batch_id) AS r
+        INSERT INTO {spec.quarantine_table} (quarantine_id, raw_line, error_code, error_detail,
+            event_id, _source_file, _source_file_row_number, _load_batch_id, _cdc_batch_id,
+            quarantined_at)
+        SELECT r.quarantine_id, r.raw_line, r.error_code, r.error_detail, r.event_id,
+            r.source_file, r.row_number, r.load_batch_id, $batch_id, $quarantined_at
+        FROM (SELECT unnest($quarantine_id) AS quarantine_id, unnest($raw_line) AS raw_line,
+                unnest($error_code) AS error_code, unnest($error_detail) AS error_detail,
+                unnest($event_id) AS event_id, unnest($source_file) AS source_file,
+                unnest($row_number) AS row_number, unnest($load_batch_id) AS load_batch_id) AS r
         WHERE NOT EXISTS (
-            SELECT 1 FROM {spec.quarantine_table} q
-            WHERE q.error_code = r.error_code AND q._load_batch_id = r.load_batch_id
-              AND q._source_file = r.source_file
-              AND q._source_file_row_number = r.row_number
+            SELECT 1 FROM {spec.quarantine_table} q WHERE q.quarantine_id = r.quarantine_id
         )
         """,  # noqa: S608
         {
-            "raw_line": [r.row.raw_line for r in rejects],
-            "error_code": [r.error_code for r in rejects],
-            "error_detail": [r.error_detail for r in rejects],
-            "event_id": [r.event_id for r in rejects],
-            "source_file": [r.row.source_file for r in rejects],
-            "row_number": [r.row.row_number for r in rejects],
-            "load_batch_id": [r.row.load_batch_id for r in rejects],
+            "quarantine_id": list(by_id),
+            "raw_line": [r.row.raw_line for r in by_id.values()],
+            "error_code": [r.error_code for r in by_id.values()],
+            "error_detail": [r.error_detail for r in by_id.values()],
+            "event_id": [r.event_id for r in by_id.values()],
+            "source_file": [r.row.source_file for r in by_id.values()],
+            "row_number": [r.row.row_number for r in by_id.values()],
+            "load_batch_id": [r.row.load_batch_id for r in by_id.values()],
             "batch_id": batch_id,
             "quarantined_at": quarantined_at,
         },
@@ -448,12 +488,9 @@ def _write_quarantine(
 
 @dataclass(frozen=True)
 class Correction:
-    """A corrected RAW line for one quarantined row; `raw_line=None` discards the row."""
+    """A corrected RAW line for one quarantine record; `raw_line=None` dismisses it."""
 
-    error_code: str
-    load_batch_id: str
-    source_file: str
-    source_file_row_number: int
+    quarantine_id: str
     raw_line: str | None
 
 
@@ -461,17 +498,18 @@ class Correction:
 class ReplayResult:
     batch_id: str | None
     replayed: int
-    discarded: int
+    dismissed: int
     not_pending: int
 
     def summary(self) -> str:
         return (
-            f"replay batch {self.batch_id or '-'}: replayed {self.replayed}, discarded "
-            f"{self.discarded}, already resolved or unknown {self.not_pending}"
+            f"replay batch {self.batch_id or '-'}: replayed {self.replayed}, dismissed "
+            f"{self.dismissed}, already resolved or unknown {self.not_pending}"
         )
 
 
 _EXPORT_KEYS: Final = (
+    "quarantine_id",
     "error_code",
     "error_detail",
     "event_id",
@@ -488,10 +526,10 @@ def export_quarantine(conn: duckdb.DuckDBPyConnection, source: CdcSource | str, 
     ensure_schema(conn)
     rows = conn.execute(
         f"""
-        SELECT error_code, error_detail, event_id, _load_batch_id, _source_file,
+        SELECT quarantine_id, error_code, error_detail, event_id, _load_batch_id, _source_file,
             _source_file_row_number, raw_line
         FROM {spec.quarantine_table} WHERE resolved_at IS NULL
-        ORDER BY quarantined_at, _source_file, _source_file_row_number
+        ORDER BY quarantined_at, _source_file, _source_file_row_number, quarantine_id
         """  # noqa: S608
     ).fetchall()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -508,14 +546,9 @@ def read_corrections(path: Path) -> list[Correction]:
             if not line.strip():
                 continue
             entry = json.loads(line)
+            raw_line = entry.get("raw_line")
             corrections.append(
-                Correction(
-                    error_code=str(entry["error_code"]),
-                    load_batch_id=str(entry["load_batch_id"]),
-                    source_file=str(entry["source_file"]),
-                    source_file_row_number=int(entry["source_file_row_number"]),
-                    raw_line=None if entry.get("raw_line") is None else str(entry["raw_line"]),
-                )
+                Correction(str(entry["quarantine_id"]), None if raw_line is None else str(raw_line))
             )
     return corrections
 
@@ -523,62 +556,65 @@ def read_corrections(path: Path) -> list[Correction]:
 def replay_quarantine(
     conn: duckdb.DuckDBPyConnection, source: CdcSource | str, corrections: Iterable[Correction]
 ) -> ReplayResult:
-    """Append corrected lines to RAW as a new batch tagged `replay-...` and resolve the rows.
+    """Append corrected lines to RAW as batch `replay-...` and resolve the original records.
 
-    Only unresolved quarantine rows are replayed, so running the same corrections twice
-    changes nothing the second time. Run CDC afterwards to move the replayed rows to CLEAN.
+    A replayed line keeps the original `_source_file` and `_source_file_row_number`, gets the
+    replay batch id (so its RAW row identity is new) and `_replay_of_quarantine_id`. The
+    original record stays in quarantine with RESOLUTION = 'REPLAYED'. Only unresolved records
+    are replayed, so running the same corrections twice changes nothing the second time. Run
+    CDC afterwards to move the replayed rows to CLEAN.
     """
     spec = resolve_cdc_source(source) if isinstance(source, str) else source
     ensure_schema(conn)
     started_at = utc_now()
     batch_id = f"replay-{spec.name}-{started_at:%Y%m%dT%H%M%S%f}Z"
-    replayed = discarded = not_pending = 0
+    replayed = dismissed = not_pending = 0
     conn.execute("BEGIN TRANSACTION")
     try:
         last_ingested = max_timestamp(conn, f"SELECT max(_ingested_at) FROM {spec.raw_table}")  # noqa: S608
         next_seq = int(
             str(scalar(conn, f"SELECT coalesce(max(_raw_seq), 0) FROM {spec.raw_table}"))  # noqa: S608
         )
-        key_filter = (
-            "error_code = ? AND _load_batch_id = ? AND _source_file = ? "
-            "AND _source_file_row_number = ? AND resolved_at IS NULL"
-        )
         for c in corrections:
-            key = [c.error_code, c.load_batch_id, c.source_file, c.source_file_row_number]
-            pending = scalar(
-                conn,
-                f"SELECT count(*) FROM {spec.quarantine_table} WHERE {key_filter}",  # noqa: S608
-                key,
-            )
-            if not pending:
+            pending = conn.execute(
+                f"SELECT _source_file, _source_file_row_number FROM {spec.quarantine_table} "  # noqa: S608
+                "WHERE quarantine_id = ? AND resolved_at IS NULL",
+                [c.quarantine_id],
+            ).fetchone()
+            if pending is None:
                 not_pending += 1
                 continue
             resolved_at = next_timestamp(last_ingested)
             last_ingested = resolved_at
             if c.raw_line is None:
-                resolution = "DISCARDED"
-                discarded += 1
+                resolution = "DISMISSED"
+                dismissed += 1
             else:
                 next_seq += 1
                 conn.execute(
-                    f"INSERT INTO {spec.raw_table} VALUES (?, ?, ?, NULL, NULL, ?, ?, ?)",  # noqa: S608
+                    f"""
+                    INSERT INTO {spec.raw_table} (raw_line, _source_file, _source_file_row_number,
+                        _load_batch_id, _ingested_at, _replay_of_quarantine_id, _raw_seq)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,  # noqa: S608
                     [
                         c.raw_line,
-                        c.source_file,
-                        c.source_file_row_number,
+                        pending[0],
+                        pending[1],
                         batch_id,
                         resolved_at,
+                        c.quarantine_id,
                         next_seq,
                     ],
                 )
-                resolution = f"REPLAYED as {batch_id}"
+                resolution = "REPLAYED"
                 replayed += 1
             conn.execute(
                 f"UPDATE {spec.quarantine_table} SET resolved_at = ?, resolution = ? "  # noqa: S608
-                f"WHERE {key_filter}",
-                [resolved_at, resolution, *key],
+                "WHERE quarantine_id = ?",
+                [resolved_at, resolution, c.quarantine_id],
             )
-        if replayed or discarded:
+        if replayed or dismissed:
             conn.execute(
                 "INSERT INTO ops.ingestion_batches VALUES "
                 "(?, ?, ?, ?, 'SUCCEEDED', 0, 0, 0, 0, ?, NULL, NULL)",
@@ -588,5 +624,104 @@ def replay_quarantine(
     except Exception:
         conn.execute("ROLLBACK")
         raise
-    has_batch = bool(replayed or discarded)
-    return ReplayResult(batch_id if has_batch else None, replayed, discarded, not_pending)
+    has_batch = bool(replayed or dismissed)
+    return ReplayResult(batch_id if has_batch else None, replayed, dismissed, not_pending)
+
+
+# --- operator retraction ------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RetractionResult:
+    source: str
+    event_id: str
+    occurred_at: datetime
+    retracted_at: datetime
+    already_retracted: bool
+
+    def summary(self) -> str:
+        if self.already_retracted:
+            return f"{self.source}: {self.event_id} was already retracted at {self.retracted_at}"
+        return (
+            f"{self.source}: retracted {self.event_id} (occurred_at {self.occurred_at}); "
+            "the next dbt run reprocesses its dates"
+        )
+
+
+def retract_event(
+    conn: duckdb.DuckDBPyConnection,
+    source: CdcSource | str,
+    event_id: str,
+    *,
+    reason: str,
+    retracted_by: str,
+) -> RetractionResult:
+    """Equivalent of OPS.SP_RETRACT_EVENT: move one CLEAN row to quarantine as `RETRACTED`.
+
+    For a record that passed the contract gate but is wrong and will not be corrected by the
+    provider. In one transaction: the quarantine record (resolved as DISMISSED, because the
+    retraction is the operator's final decision), the `ops.event_retractions` row that
+    incremental models read as a change source, and the CLEAN delete. Idempotent per event.
+    """
+    spec = resolve_cdc_source(source) if isinstance(source, str) else source
+    if not reason.strip() or not retracted_by.strip():
+        raise ValueError("a retraction needs a reason and the operator who made it")
+    ensure_schema(conn)
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        existing = conn.execute(
+            "SELECT occurred_at, retracted_at FROM ops.event_retractions "
+            "WHERE source = ? AND event_id = ?",
+            [spec.name, event_id],
+        ).fetchone()
+        if existing is not None:
+            conn.execute("ROLLBACK")
+            return RetractionResult(spec.name, event_id, existing[0], existing[1], True)
+        row = conn.execute(
+            f"""
+            SELECT c.occurred_at, c._load_batch_id, c._source_file, c._source_file_row_number,
+                coalesce(r.raw_line, CAST(c.payload AS VARCHAR))
+            FROM {spec.clean_table} c
+            LEFT JOIN {spec.raw_table} r
+                ON r._load_batch_id = c._load_batch_id AND r._source_file = c._source_file
+                AND r._source_file_row_number = c._source_file_row_number
+            WHERE c.event_id = ?
+            """,  # noqa: S608
+            [event_id],
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"{event_id} is not in {spec.clean_table}; nothing to retract")
+        occurred_at, load_batch_id, source_file, row_number, raw_line = row
+        retracted_at = next_timestamp(
+            max_timestamp(conn, "SELECT max(retracted_at) FROM ops.event_retractions")
+        )
+        conn.execute(
+            f"""
+            INSERT INTO {spec.quarantine_table} (quarantine_id, raw_line, error_code, error_detail,
+                event_id, _source_file, _source_file_row_number, _load_batch_id, _cdc_batch_id,
+                quarantined_at, resolved_at, resolution)
+            VALUES (?, ?, 'RETRACTED', ?, ?, ?, ?, ?, ?, ?, ?, 'DISMISSED')
+            """,  # noqa: S608
+            [
+                quarantine_id(load_batch_id, source_file, row_number, "RETRACTED"),
+                raw_line,
+                f"retracted by {retracted_by}: {reason}",
+                event_id,
+                source_file,
+                row_number,
+                load_batch_id,
+                f"retract-{spec.name}-{retracted_at:%Y%m%dT%H%M%S%f}Z",
+                retracted_at,
+                retracted_at,
+            ],
+        )
+        conn.execute(
+            "INSERT INTO ops.event_retractions VALUES (?, ?, ?, ?, ?, ?)",
+            [event_id, spec.name, occurred_at, retracted_at, reason, retracted_by],
+        )
+        conn.execute(f"DELETE FROM {spec.clean_table} WHERE event_id = ?", [event_id])  # noqa: S608
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return RetractionResult(spec.name, event_id, occurred_at, retracted_at, False)

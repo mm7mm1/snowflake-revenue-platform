@@ -1,38 +1,15 @@
 {{
     config(
         materialized='incremental',
-        incremental_strategy='delete+insert',
-        unique_key='date_day',
-        on_schema_change='fail'
+        incremental_strategy='append',
+        on_schema_change='fail',
+        pre_hook="{{ delete_reprocessed_days(usage_change_sources(), var('usage_lookback_days')) }}"
     )
 }}
 {%- set as_of_date = get_as_of_date() -%}
-{#- Same change-driven pattern as fct_daily_subscription_snapshot. Usage, billing customer
-    events and CRM rows are written by three independent processes, hence three clocks. -#}
-{%- set reprocess_from = incremental_reprocess_from(
-    [
-        {
-            'relation': ref('stg_product__usage_events'),
-            'date_expr': 'cast(occurred_at as date)',
-            'loaded_at_expr': '_cdc_processed_at',
-            'watermark_column': 'source_watermark',
-        },
-        {
-            'relation': ref('stg_billing__customers'),
-            'date_expr': 'cast(occurred_at as date)',
-            'loaded_at_expr': '_cdc_processed_at',
-            'watermark_column': 'billing_watermark',
-        },
-        {
-            'relation': ref('stg_crm__accounts'),
-            'date_expr': 'cast(modified_at as date)',
-            'loaded_at_expr': '_ingested_at',
-            'watermark_column': 'crm_watermark',
-        },
-    ],
-    var('usage_lookback_days'),
-    as_of_date,
-) -%}
+{#- Same range replacement as fct_daily_subscription_snapshot. Usage, billing customer events,
+    CRM rows and retractions are written by four independent processes, hence four clocks. -#}
+{%- set change_sources = usage_change_sources() -%}
 
 -- One row per customer and UTC day with at least one usage event (sparse).
 with events as (
@@ -44,9 +21,7 @@ with events as (
         duration_ms
     from {{ ref('stg_product__usage_events') }}
     where cast(occurred_at as date) <= {{ date_literal(as_of_date) }}
-    {%- if reprocess_from %}
-        and cast(occurred_at as date) >= {{ date_literal(reprocess_from) }}
-    {%- endif %}
+        {{ after_last_stored_day('cast(occurred_at as date)') }}
 ),
 
 daily as (
@@ -75,7 +50,8 @@ watermarks as (
     select
         (select max(_cdc_processed_at) from {{ ref('stg_product__usage_events') }}) as source_watermark,
         (select max(_cdc_processed_at) from {{ ref('stg_billing__events') }}) as billing_watermark,
-        (select max(_ingested_at) from {{ ref('stg_crm__accounts') }}) as crm_watermark
+        (select max(_ingested_at) from {{ ref('stg_crm__accounts') }}) as crm_watermark,
+        {{ retraction_watermark('product_usage_events') }} as retraction_watermark
 )
 
 select
@@ -92,7 +68,8 @@ select
     cast(daily.total_duration_ms as bigint) as total_duration_ms,
     cast(watermarks.source_watermark as timestamp) as source_watermark,
     cast(watermarks.billing_watermark as timestamp) as billing_watermark,
-    cast(watermarks.crm_watermark as timestamp) as crm_watermark
+    cast(watermarks.crm_watermark as timestamp) as crm_watermark,
+    cast(watermarks.retraction_watermark as timestamp) as retraction_watermark
 from daily
 left join customers
     on daily.customer_id = customers.customer_id

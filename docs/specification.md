@@ -274,8 +274,10 @@ JSON lines are loaded as text with a CSV file format (`FIELD_DELIMITER = NONE`,
 into VARIANT (`TRY_PARSE_JSON`) happens in the CDC step. `RAW_LINE` is the system of record.
 
 `RAW.CRM_ACCOUNTS`: all CSV columns as VARCHAR (loaded with `MATCH_BY_COLUMN_NAME` and
-`PARSE_HEADER = TRUE`, schema evolution enabled; schema evolution does not work with COPY
-transformations, so file metadata is captured with the `INCLUDE_METADATA` copy option) +
+`PARSE_HEADER = TRUE`; new header columns are added as VARCHAR by the load procedure and logged
+in `OPS.SCHEMA_EVOLUTION_LOG`, because table-level schema evolution does not apply to COPY run
+by a task; MATCH_BY_COLUMN_NAME forbids COPY transformations, so file metadata is captured with
+the `INCLUDE_METADATA` copy option) +
 `_SOURCE_FILE`, `_SOURCE_FILE_ROW_NUMBER`, `_INGESTED_AT` (and `_LOAD_BATCH_ID` where the
 load mechanism allows it).
 
@@ -317,17 +319,22 @@ CDC rules (identical in Snowflake and the local simulation):
    | invoice | `invoice_id`, `customer_id`; `currency` in (USD, EUR, GBP); `status` in (open, paid, void, uncollectible); `lines` array; every line: `amount` int, `discount_amount` int >= 0, `period_start` <= `period_end`; `total`, `amount_paid` int, `amount_paid` >= 0 |
    | payment | `payment_id`, `invoice_id`; `amount` int > 0; `currency` in (USD, EUR, GBP); `status` in (succeeded, failed); `attempt_number` int 1..4 |
    | refund | `refund_id`, `payment_id`; `amount` int > 0; `currency` in (USD, EUR, GBP) |
-   | usage event | `event_id`, `customer_id` non-empty; `event_name` in the list of 2.2; `occurred_at` ISO-8601 |
+   | usage event | `event_id`, `customer_id` non-empty; `event_name` in the list of 2.2; `occurred_at` ISO-8601; `user_id` non-empty; `received_at` ISO-8601; `properties.duration_ms` absent or int >= 0 |
+   | parsed by staging | price `plan_tier` int, `created_at`; subscription `start_date`, `created_at` ISO-8601, `trial_start`, `trial_end`, `canceled_at`, `ended_at` null or ISO-8601, `cancel_at_period_end` boolean, discount `duration_in_months` null or int; invoice `subtotal`, `discount_total`, `amount_remaining`, `attempt_count` int, `invoice_date`, `due_date`, `period_start`, `period_end` ISO-8601, `next_payment_attempt` null or ISO-8601, every line `line_id`, `line_type` in (subscription, proration), `quantity` int >= 1; payment `attempted_at`, refund `refunded_at` ISO-8601 |
 
    A record that is wrong but passes the gate (for example a valid but incorrect price) is
    corrected by the provider with a superseding event, or retracted by an operator with
    `OPS.SP_RETRACT_EVENT`, which moves the CLEAN row to quarantine (`RETRACTED`) and logs it
-   in `OPS.EVENT_RETRACTIONS` so downstream incremental models reprocess its dates.
+   in `OPS.EVENT_RETRACTIONS` so downstream incremental models reprocess its dates (locally:
+   `srp retract-event`). The `RETRACTED` record is inserted already resolved
+   (`RESOLUTION = 'DISMISSED'`); later copies of a retracted `event_id` are quarantined as
+   `RETRACTED` instead of being inserted again.
 4. Within the batch keep the first copy per `event_id` ordered by
    `(_INGESTED_AT, _SOURCE_FILE, _SOURCE_FILE_ROW_NUMBER)`.
 5. `MERGE` into CLEAN on `EVENT_ID`: insert when not matched; never update. If matched and
    the payload hash differs, write `ERROR_CODE = 'PAYLOAD_CONFLICT'` to quarantine.
-   A later copy within the same batch whose hash differs from the kept first copy is
+   Every copy is compared with one reference copy: the CLEAN copy if the `event_id` is
+   already in CLEAN, otherwise the kept first copy of the batch; a copy whose hash differs is
    quarantined the same way, so the result does not depend on how rows are batched.
 6. Steps 1-5 plus an `OPS.CDC_RUNS` audit row commit in one transaction. A failure rolls back
    everything, including the stream offset, so a retry reprocesses the same rows.
@@ -398,15 +405,16 @@ Account-level functional roles (per environment):
 | `SRP_<ENV>_ANALYST` | read-only marts | analysts, `SRP_<ENV>_ENGINEER` |
 | `SRP_<ENV>_PII_READER` | sees unmasked PII (Enterprise edition only) | explicitly assigned users |
 
-Platform-level roles: `SRP_PROVISIONER` (Terraform; created once by bootstrap SQL run by an
-administrator; granted to `SECURITYADMIN` because it holds `MANAGE GRANTS`) and
+Platform-level roles: `SRP_PROVISIONER` (privileged administrator role used interactively by
+named administrators to run Terraform; created once by bootstrap SQL run by an administrator;
+granted to `SECURITYADMIN` because it holds `MANAGE GRANTS`; no service user) and
 `SRP_SECURITY_ADMIN` (policies, optional).
 
 Access roles are **database roles** inside each environment database:
 
 | Database role | Privileges |
 |---------------|-----------|
-| `RAW_RW` | RAW, CLEAN, QUARANTINE, OPS: usage, select, insert, update, delete, truncate; stage/file format usage; procedure usage; monitor/operate tasks and pipes; create table/stream/task/pipe/procedure in those schemas |
+| `RAW_RW` | RAW, CLEAN, QUARANTINE, OPS: usage, select; select on OPS streams; usage on OPS procedures; monitor/operate OPS tasks and RAW pipes; create task in OPS. No DML or truncate: writes happen only inside the owner's rights load, CDC, replay and retraction procedures |
 | `RAW_R` | RAW, CLEAN, QUARANTINE, OPS: usage, select; monitor tasks and pipes |
 | `ANALYTICS_RW` | STAGING, INTERMEDIATE, CORE, MARTS, MONITORING: usage, create table/view/dynamic table, select, DML; insert on `OPS.DBT_RUN_RESULTS` |
 | `ANALYTICS_R` | STAGING, INTERMEDIATE, CORE, MARTS, MONITORING: usage, select |
@@ -440,9 +448,11 @@ role `SRP_<ENV>_TRANSFORMER`, default warehouse `SRP_<ENV>_TRANSFORM_WH`). Optio
 | CRM accounts | COPY INTO in daily task graph | daily | small reference data |
 | FX rates | COPY INTO in daily task graph | daily | small reference data |
 
-COPY uses `ON_ERROR = SKIP_FILE` for file-level isolation (a corrupt file does not block other
-files); because JSON is loaded as text, invalid JSON lines do not fail the file and are
-quarantined by CDC instead.
+Bulk COPY uses `ON_ERROR = ABORT_STATEMENT` per batch of files and, when that fails on a data
+error, retries file by file so that a corrupt file is audited as `LOAD_FAILED` without blocking
+other files (`ON_ERROR` is documented as unreliable for CSV loads into tables with streams). The
+optional Snowpipe keeps its default `SKIP_FILE` and is monitored for partial loads. Because JSON
+is loaded as text, invalid JSON lines do not fail the file and are quarantined by CDC instead.
 
 ## 4. Transformation design (dbt)
 
@@ -497,15 +507,18 @@ Models (`stg_` = view, `int_` = view or table, `dim_`/`fct_` = table or incremen
 | `mart_revenue_summary_monthly` | month |
 | `mart_payment_health_monthly` | month |
 | `mart_account_health` | customer (current) |
-| `mart_dunning_queue` | invoice currently in dunning (Snowflake dynamic table, `TARGET_LAG = '1 hour'`; table on DuckDB; no contract) |
+| `mart_dunning_queue` | invoice currently in dunning (Snowflake dynamic table, `TARGET_LAG = '1 hour'` in production via var `dunning_queue_target_lag`; dev/test omit it, so the table has `SCHEDULER = DISABLE` and each dbt run refreshes it; table on DuckDB; no contract) |
 | `dq_*` (schema `MONITORING`) | volume anomaly, duplicate rates, schema drift, quarantine summary, cash reconciliation |
 
 `dim_customer` is built from retained CRM history rather than dbt snapshots so that history
 is reproducible from RAW. Facts carry both natural keys and point-in-time surrogate keys.
 
 ### 4.1 Incremental strategy for the daily snapshot
-`fct_daily_subscription_snapshot` uses `delete+insert` with `unique_key = 'date_day'`.
-Each run recomputes **all subscriptions** for every day `>= reprocess_from` where
+`fct_daily_subscription_snapshot` is range-replaced: a pre-hook deletes every stored day
+`>= reprocess_from` and the model inserts all days after the last remaining day, so a day
+whose rows all disappeared is removed as in a full refresh (`delete+insert` on the keys of
+the new rows would keep it). Each run recomputes **all subscriptions** for every day
+`>= reprocess_from` where
 `reprocess_from = min(` earliest `occurred_at` date of subscription events with
 `_cdc_processed_at` greater than the max `_cdc_processed_at` already reflected in the
 table`, the day after the last stored date_day, as_of_date - lookback_days)`; `lookback_days`
@@ -515,10 +528,16 @@ events and corrections of any age produce the same result as a full refresh. The
 single serialized task, so committed `_cdc_processed_at` values are monotonic. CRM versions
 change customer attributes on past days, so they are a second change source with their own
 watermark column (`crm_watermark`, max `_ingested_at`); watermarks of different writers are
-never compared with each other. `fct_daily_account_usage` uses the same mechanism.
+never compared with each other. Customer events (billing CDC clock) and
+`OPS.EVENT_RETRACTIONS` (date `occurred_at`, clock `retracted_at`, column
+`retraction_watermark`) are further change sources. Rows are re-read from
+`watermark_safety_minutes` before each stored watermark (default 60 on Snowflake, where a
+commit can become visible after a later timestamp was read; 0 locally).
+`fct_daily_account_usage` uses the same mechanism.
 
-`as_of_date` (dbt var, default: max `occurred_at` date in CLEAN) bounds the snapshot so runs
-are deterministic.
+`as_of_date` (dbt var, default: max `occurred_at` date of CLEAN billing rows committed before
+the dbt invocation started) bounds the snapshot and every fact so runs are deterministic;
+one macro defines it for all models.
 
 ## 5. Metric definitions
 
@@ -592,8 +611,11 @@ were active at the previous month end ended with `cancellation_reason = 'payment
   eventually paid.
 - Recognized revenue (simplified, **not** ASC 606 / IFRS 15 compliant): each line of a
   non-void, non-uncollectible invoice is recognized straight-line per day over
-  `[period_start, period_end)` at the invoice-date spot rate. Proration lines are recognized
-  over their own period.
+  `[period_start, min(period_end, service_end))` at the invoice-date spot rate, where
+  `service_end` is the subscription's final cancellation (`ended_at`) if it happened by
+  `as_of_date`. The unserved remainder of a cut-short invoice minus its
+  `subscription_canceled` refunds is recognized in the cancellation month. Proration lines
+  are recognized over their own period.
 
 ## 6. Simulation rules (generator)
 - Time window default `2024-01-01` to `2025-12-31` (UTC). `as_of` = window end.

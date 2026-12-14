@@ -73,7 +73,16 @@ def test_unknown_event_type(make) -> None:
     def mutate(e):
         e["event_type"] = "subscription.paused"
 
-    assert _violations(make, mutate) == ["unknown event_type: subscription.paused"]
+    assert _violations(make, mutate) == ["invalid value: event_type = 'subscription.paused'"]
+
+
+def test_entity_type_must_match_event_type(make) -> None:
+    def mutate(e):
+        e["entity_type"] = "invoice"
+
+    assert _violations(make, mutate) == [
+        "invalid value: entity_type must be subscription for subscription.updated"
+    ]
 
 
 def test_bad_timestamps(make) -> None:
@@ -91,13 +100,13 @@ def test_unknown_currency(make) -> None:
     def mutate(e):
         e["data"]["object"]["currency"] = "JPY"
 
-    assert _violations(make, mutate) == ["unknown currency: JPY"]
+    assert _violations(make, mutate) == ["invalid value: data.object.currency = 'JPY'"]
 
 
 def test_non_positive_quantity(make) -> None:
     obj = make.subscription_obj(quantity=0)
     assert _violations(make, lambda e: None, obj=obj) == [
-        "non-positive quantity: data.object.items[0].quantity"
+        "out of range: data.object.items[0].quantity = 0"
     ]
 
 
@@ -108,14 +117,56 @@ def test_amounts_must_be_integers(make) -> None:
 
     violations = _violations(make, mutate, "invoice.finalized", make.invoice_obj())
     assert violations == [
-        "non-integer amount: data.object.total",
-        "non-integer amount: data.object.lines[0].amount",
+        "non-integer value: data.object.lines[0].amount",
+        "non-integer value: data.object.total",
     ]
 
 
 def test_refund_amount_must_be_positive(make) -> None:
     assert _violations(make, lambda e: None, "refund.created", make.refund_obj(0)) == [
-        "non-positive refund amount: data.object.amount"
+        "out of range: data.object.amount = 0"
+    ]
+
+
+def test_discount_rules_that_change_mrr(make) -> None:
+    """percent_off outside 1..100 passed the old gate and silently changed MRR (review H4)."""
+
+    def discount(**overrides):
+        def mutate(e):
+            e["data"]["object"]["discount"] = {
+                "coupon_id": "WELCOME20",
+                "percent_off": 20,
+                "duration": "repeating",
+                "duration_in_months": 3,
+                "start": "2024-03-01T00:00:00Z",
+                "end": "2024-06-01T00:00:00Z",
+                **overrides,
+            }
+
+        return mutate
+
+    assert _violations(make, discount()) == []
+    assert _violations(make, discount(percent_off=-50)) == [
+        "out of range: data.object.discount.percent_off = -50"
+    ]
+    assert _violations(make, discount(end="2024-03-01T00:00:00Z")) == [
+        "invalid value: data.object.discount.end must be > start"
+    ]
+
+
+def test_cross_field_subscription_rules(make) -> None:
+    def mixed_intervals(e):
+        item = dict(e["data"]["object"]["items"][0], billing_interval="year")
+        e["data"]["object"]["items"].append(item)
+
+    def empty_period(e):
+        e["data"]["object"]["current_period_end"] = e["data"]["object"]["current_period_start"]
+
+    assert _violations(make, mixed_intervals) == [
+        "invalid value: data.object.items billing_interval differs between items"
+    ]
+    assert _violations(make, empty_period) == [
+        "invalid value: data.object.current_period_start must be < current_period_end"
     ]
 
 
@@ -123,7 +174,10 @@ def test_usage_event_contract(make) -> None:
     assert validate_usage_event(json.loads(make.usage_event("u1"))) == []
     bad = json.loads(make.usage_event("u1", event_name="purchase"))
     del bad["user_id"]
-    assert validate_usage_event(bad) == ["missing field: user_id", "unknown event_name: purchase"]
+    assert validate_usage_event(bad) == [
+        "invalid value: event_name = 'purchase'",
+        "missing field: user_id",
+    ]
 
 
 def test_iso_timestamp_format() -> None:

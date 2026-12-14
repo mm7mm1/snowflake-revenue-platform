@@ -71,7 +71,7 @@ models:
         data_tests:
           - accepted_values:
               arguments:
-                values: ["INVALID_JSON", "CONTRACT_VIOLATION", "PAYLOAD_CONFLICT"]
+                values: ["INVALID_JSON", "CONTRACT_VIOLATION", "PAYLOAD_CONFLICT", "RETRACTED"]
           - expression_is_true:
               arguments:
                 expression: "error_code <> 'PAYLOAD_CONFLICT'"

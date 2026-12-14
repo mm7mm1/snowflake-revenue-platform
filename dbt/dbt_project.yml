@@ -16,13 +16,14 @@ flags:
   require_generic_test_arguments_property: true
 
 vars:
-  # Upper bound of every time series. Unset = max occurred_at date in CLEAN.BILLING_EVENTS.
-  # Scheduled production runs should pass it explicitly so all models of one invocation
-  # agree even if CDC commits while dbt is running.
+  # Upper bound of every time series (macro get_as_of_date). Unset = max occurred_at date of
+  # CLEAN.BILLING_EVENTS rows committed before the invocation started. Scheduled production
+  # runs and historical reruns pass it explicitly.
   as_of_date: null
   snapshot_lookback_days: 3
-  # Re-examine CDC rows this many minutes before the stored watermark (see incremental_reprocess_from).
-  watermark_safety_minutes: 60
+  # Minutes of CDC rows re-examined before the stored watermark. Unset = 60 on Snowflake
+  # (late commit visibility), 0 locally (one process); see macro watermark_safety_minutes.
+  watermark_safety_minutes: null
   usage_lookback_days: 3
   calendar_start_date: "2020-01-01"
   calendar_end_date: "2030-12-31"
@@ -35,6 +36,9 @@ vars:
   enable_enterprise_policies: false
   # Snowflake only. Defaults to the profile warehouse when unset.
   dynamic_table_warehouse: null
+  # Snowflake only. TARGET_LAG of mart_dunning_queue: null = refreshed by each dbt run
+  # (dev/test), '1 hour' in production (see the model header).
+  dunning_queue_target_lag: null
   # Local failure drills only: the named model fails before it runs (see simulate_failure_guard).
   simulate_failure_model: null
 

@@ -1,6 +1,8 @@
--- One row per payment attempt. USD at the spot rate of the attempt date.
+{%- set as_of_date = get_as_of_date() -%}
+-- One row per payment attempt up to as_of_date. USD at the spot rate of the attempt date.
 with payments as (
     select * from {{ ref('stg_billing__payments') }}
+    where occurred_at < {{ day_end_exclusive(date_literal(as_of_date)) }}
 ),
 
 customers as (

@@ -13,7 +13,7 @@ How the dbt models treat each business situation. Source behaviour is defined in
 | Upgrade (tier or seats up) | Effective immediately: the new state is valued from the end of the day of the event. Proration lines (credit negative, charge positive) are invoiced on a `subscription_update` invoice and recognized over their own period. |
 | Downgrade (tier or seats down) | Takes effect at `current_period_end`; the source emits the state change at that time, so MRR falls then, not when the downgrade was requested. |
 | Cancellation at period end | `cancel_at_period_end = true` keeps full MRR until the `subscription.canceled` event at period end (`change_type` `cancellation_scheduled`, then `canceled`). |
-| Immediate cancellation | MRR stops at the end of the cancellation day. The prorated refund of annual plans appears in refunds and net cash, never as negative MRR. |
+| Immediate cancellation | MRR stops at the end of the cancellation day. The prorated refund of annual plans appears in refunds and net cash, never as negative MRR. Recognition stops at `ended_at`; the unserved remainder net of `subscription_canceled` refunds is recognized in the cancellation month ([metrics.md](metrics.md)). |
 | `past_due` | Stays in MRR during dunning (retries at +3, +5, +7 days). Recovery returns to `active` without any MRR movement. After four failed attempts the invoice becomes `uncollectible` and the subscription `canceled` with `payment_failed`. |
 | Involuntary churn | A churned customer whose every subscription that contributed MRR at the previous month end ended with `payment_failed`; any other churn is voluntary. |
 | Reactivation | A customer returning to MRR > 0 after an earlier month end with MRR (typically a new subscription). The customer keeps its original cohort. |
@@ -50,8 +50,12 @@ How the dbt models treat each business situation. Source behaviour is defined in
 - State is always ordered by `(occurred_at, entity_version)`, never by arrival.
 - Late events and corrections trigger reprocessing of every affected day in the
   incremental models (see [data-model.md](data-model.md)); results equal a full refresh.
-- `as_of_date` (dbt var, default: latest `occurred_at` in CLEAN) bounds every time series.
-  The month that contains it is reported as incomplete.
+- `as_of_date` bounds every time series and every fact (invoices, payments, refunds,
+  subscription events, daily facts). One macro (`get_as_of_date`) defines it: the dbt var if
+  set, else the latest `occurred_at` date among CLEAN billing rows committed before the dbt
+  invocation started (`_cdc_processed_at <= run_started_at`), so all models of one
+  invocation agree even if CDC commits meanwhile. Production deploys should pass it
+  explicitly. The month that contains it is reported as incomplete.
 
 ## Customers and reference data
 

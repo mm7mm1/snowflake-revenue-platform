@@ -13,4 +13,4 @@ select
 from {{ ref('stg_billing__events') }}
 where entity_type = 'refund'
     and not is_superseded
-qualify row_number() over (partition by entity_id order by occurred_at desc, entity_version desc) = 1
+qualify row_number() over (partition by entity_id order by occurred_at desc, entity_version desc, event_id desc) = 1

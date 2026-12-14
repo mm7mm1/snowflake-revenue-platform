@@ -12,7 +12,7 @@ states what each family of numbers means and where it lives.
 | Invoiced | What did we bill this month? | invoice `total` by invoice date, excluding `void` | spot, invoice date | `mart_revenue_summary_monthly.invoiced_usd` |
 | Collected | What cash came in? | `succeeded` payment attempts by attempt date | spot, attempt date | `collected_usd` |
 | Refunds | What cash went back? | refunds by `refunded_at` | spot, refund date | `refunds_usd`, `net_cash_usd` |
-| Recognized | What part of invoiced amounts belongs to this month? | straight-line per day over line periods | spot, invoice date | `recognized_revenue_usd` |
+| Recognized | What part of invoiced amounts belongs to this month? | straight-line per day over the served part of line periods (see below) | spot, invoice date | `recognized_revenue_usd` |
 
 They are not expected to reconcile to each other: annual plans invoice twelve months at
 once, failed payments delay cash, refunds can relate to earlier months, and MRR uses
@@ -21,6 +21,17 @@ but are not recognized.
 
 **Recognized revenue is a simplified allocation for analytics. It is not ASC 606 or IFRS 15
 revenue recognition** and must not be used for financial reporting.
+
+Recognition rule: each line of a non-void, non-uncollectible invoice is recognized
+straight-line per day over `[period_start, min(period_end, service_end))`, where
+`service_end` is the date of the subscription's final cancellation (`ended_at`) if it
+happened by `as_of_date`. When a cancellation cuts a line short, the unserved remainder of
+the invoice minus its `subscription_canceled` refunds is recognized once, in the
+cancellation month. An invoice therefore recognizes `total - cancellation refunds` in all
+and nothing after the service ended (golden scenario g06, dbt unit test
+`test_recognition_stops_at_immediate_cancellation`). Known simplifications: periods are cut
+to whole days, each line x month is rounded to 6 decimals (the sum of months can differ
+from the line by a few millionths), and history is restated when an invoice status changes.
 
 ## MRR
 
@@ -68,11 +79,25 @@ Dunning recovery for recent months is provisional while retries are still schedu
 
 ## Verification
 
-- `data/truth/` (generator state, independent of event processing):
-  `customer_month_end_mrr.csv` vs `int_customer_month_end_mrr`, `monthly_cash.csv` vs
-  `mart_revenue_summary_monthly`, `payment_attempts_monthly.csv` vs
-  `mart_payment_health_monthly`.
-- `tests/golden/expected_*.csv`: hand-calculated scenarios.
-- dbt singular tests enforce the movement identity, opening = previous closing, movement
-  totals per customer, snapshot vs month-end equality, invoice line totals, refund caps and
-  RAW line accounting.
+`srp verify-local` recomputes from `data/truth/` (generator state, independent of event
+processing) in plain Python and compares with the marts:
+
+| Check | Truth input | Mart | Tolerance |
+|-------|-------------|------|-----------|
+| Customer month-end MRR, monthly closing and movements | `customer_month_end_mrr.csv` | `int_customer_month_end_mrr`, `mart_mrr_monthly`, `mart_mrr_movements` | 0.000001 USD |
+| Logo churn, monthly GRR/NRR, trailing-12-month GRR/NRR | same | `mart_mrr_monthly` | 0.000001 |
+| Cohort logo and net revenue retention | same | `mart_customer_retention` | 0.000001 |
+| Cash (invoiced, collected, refunded) | `monthly_cash.csv` | `mart_revenue_summary_monthly` | 0.01 USD per month |
+| Payment attempts and failure rate | `payment_attempts_monthly.csv` | `mart_payment_health_monthly` | exact / 0.000001 |
+
+Rates are exact decimal ratios rounded half away from zero to 6 places on both sides, so
+they agree exactly unless an input differs; one unit in the last place absorbs a rounding
+flip caused by an MRR difference inside the MRR tolerance. An undefined rate (zero
+denominator) must be NULL on both sides. A check that cannot run fails.
+
+Other evidence: `tests/golden/expected_*.csv` (hand-calculated scenarios) and dbt unit tests
+(movement classification, recognition). The singular dbt tests (movement identity,
+opening = previous closing, movement totals per customer, snapshot vs month-end, invoice line
+totals, refund caps, RAW line accounting) are regression guards: several hold by
+construction and cannot detect a wrong formula. Recognized revenue has no truth file; it is
+covered by the unit test only.

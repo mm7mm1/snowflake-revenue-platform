@@ -1,44 +1,21 @@
 {{
     config(
         materialized='incremental',
-        incremental_strategy='delete+insert',
-        unique_key='date_day',
-        on_schema_change='fail'
+        incremental_strategy='append',
+        on_schema_change='fail',
+        pre_hook="{{ delete_reprocessed_days(snapshot_change_sources(), var('snapshot_lookback_days')) }}"
     )
 }}
 {%- set as_of_date = get_as_of_date() -%}
 {#-
-  Change-driven reprocessing (spec 4.1). Subscription and billing customer events share
-  the billing CDC clock (source_watermark); CRM rows are loaded by a different process and
-  carry their own clock (crm_watermark), because late CRM data moves customer_key.
+  Range replacement (spec 4.1): the pre-hook computes reprocess_from from the change sources
+  and deletes every stored day >= it; this query rebuilds every day after the last surviving
+  day. Calling snapshot_change_sources() here records its refs as dependencies at parse time.
 -#}
-{%- set reprocess_from = incremental_reprocess_from(
-    [
-        {
-            'relation': ref('stg_billing__subscription_events'),
-            'date_expr': 'cast(occurred_at as date)',
-            'loaded_at_expr': '_cdc_processed_at',
-            'watermark_column': 'source_watermark',
-        },
-        {
-            'relation': ref('stg_billing__customers'),
-            'date_expr': 'cast(occurred_at as date)',
-            'loaded_at_expr': '_cdc_processed_at',
-            'watermark_column': 'source_watermark',
-        },
-        {
-            'relation': ref('stg_crm__accounts'),
-            'date_expr': 'cast(modified_at as date)',
-            'loaded_at_expr': '_ingested_at',
-            'watermark_column': 'crm_watermark',
-        },
-    ],
-    var('snapshot_lookback_days'),
-    as_of_date,
-) -%}
+{%- set change_sources = snapshot_change_sources() -%}
 
 -- Subscription state and MRR at the end of every day (spec 5.1). Every run recomputes all
--- subscriptions for all days >= reprocess_from, so the result equals a full refresh.
+-- subscriptions for all replaced days, so the result equals a full refresh.
 -- A subscription has rows from the day of its first event until as_of_date, or until the
 -- day it reaches its final 'canceled' state.
 with versions as (
@@ -72,9 +49,7 @@ version_days as (
         and (versions.valid_to is null or calendar.date_day < cast(versions.valid_to as date))
         and calendar.date_day <= subscription_end.last_snapshot_day
         and calendar.date_day <= {{ date_literal(as_of_date) }}
-    {%- if reprocess_from %}
-        and calendar.date_day >= {{ date_literal(reprocess_from) }}
-    {%- endif %}
+        {{ after_last_stored_day('calendar.date_day') }}
 ),
 
 item_values as (
@@ -116,7 +91,8 @@ customers as (
 watermarks as (
     select
         (select max(_cdc_processed_at) from {{ ref('stg_billing__events') }}) as source_watermark,
-        (select max(_ingested_at) from {{ ref('stg_crm__accounts') }}) as crm_watermark
+        (select max(_ingested_at) from {{ ref('stg_crm__accounts') }}) as crm_watermark,
+        {{ retraction_watermark('billing_events') }} as retraction_watermark
 )
 
 select
@@ -141,7 +117,8 @@ select
         as decimal(38, 6)
     ) as mrr_usd,
     cast(watermarks.source_watermark as timestamp) as source_watermark,
-    cast(watermarks.crm_watermark as timestamp) as crm_watermark
+    cast(watermarks.crm_watermark as timestamp) as crm_watermark,
+    cast(watermarks.retraction_watermark as timestamp) as retraction_watermark
 from version_days
 left join item_values
     on version_days.subscription_key = item_values.subscription_key
