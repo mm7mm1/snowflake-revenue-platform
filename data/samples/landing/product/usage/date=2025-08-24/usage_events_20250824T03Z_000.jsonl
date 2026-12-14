@@ -1,0 +1,2 @@
+{"event_id":"use_507e99c42ec4ee92","event_name":"api_call","occurred_at":"2025-08-24T03:35:53Z","received_at":"2025-08-24T03:37:15Z","customer_id":"cus_000013","user_id":"usr_000013_06","properties":{"feature":"api","duration_ms":11677,"client":{"platform":"api","app_version":"4.19.1"}}}
+{"event_id":"use_70de3473ae667c2f","event_name":"login","occurred_at":"2025-08-24T03:44:16Z","received_at":"2025-08-24T03:44:21Z","customer_id":"cus_000006","user_id":"usr_000006_24","properties":{"feature":"auth","duration_ms":11399,"client":{"platform":"web","app_version":"4.19.0"}}}

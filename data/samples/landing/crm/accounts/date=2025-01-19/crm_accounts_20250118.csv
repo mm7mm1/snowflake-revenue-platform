@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at
+ACC-000002,Amber Textiles 0002,cus_000002,MID_MARKET,Financial Services,IE,EMEA,account.owner01@example.com,51-200,false,2025-01-18T15:33:24Z

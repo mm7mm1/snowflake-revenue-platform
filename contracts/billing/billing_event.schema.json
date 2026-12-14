@@ -1,0 +1,281 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.srp.example.com/billing/billing_event.schema.json",
+  "title": "Billing provider event envelope (spec 2.1)",
+  "description": "Accepts schema_version 1 and 2. Unknown fields are allowed for forward compatibility; required fields, types and enumerations are enforced. data.object is validated against the entity contract selected by event_type.",
+  "type": "object",
+  "required": [
+    "event_id",
+    "event_type",
+    "schema_version",
+    "occurred_at",
+    "emitted_at",
+    "entity_type",
+    "entity_id",
+    "entity_version",
+    "supersedes_event_id",
+    "data"
+  ],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "pattern": "^evt_[A-Za-z0-9]+$"
+    },
+    "event_type": {
+      "enum": [
+        "price.created",
+        "price.updated",
+        "customer.created",
+        "customer.updated",
+        "subscription.created",
+        "subscription.updated",
+        "subscription.canceled",
+        "invoice.finalized",
+        "invoice.paid",
+        "invoice.payment_failed",
+        "invoice.voided",
+        "invoice.marked_uncollectible",
+        "payment.succeeded",
+        "payment.failed",
+        "refund.created"
+      ]
+    },
+    "schema_version": {
+      "type": "integer",
+      "enum": [
+        1,
+        2
+      ]
+    },
+    "occurred_at": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "emitted_at": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "entity_type": {
+      "enum": [
+        "price",
+        "customer",
+        "subscription",
+        "invoice",
+        "payment",
+        "refund"
+      ]
+    },
+    "entity_id": {
+      "$ref": "common.schema.json#/$defs/non_empty_string"
+    },
+    "entity_version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "supersedes_event_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^evt_[A-Za-z0-9]+$"
+    },
+    "source_region": {
+      "description": "schema_version 2 (optional).",
+      "enum": [
+        "eu-west",
+        "us-east"
+      ]
+    },
+    "data": {
+      "type": "object",
+      "required": [
+        "object"
+      ],
+      "properties": {
+        "object": {
+          "type": "object"
+        },
+        "previous_attributes": {
+          "type": "object"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "event_type"
+        ],
+        "properties": {
+          "event_type": {
+            "enum": [
+              "price.created",
+              "price.updated"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "price"
+          },
+          "data": {
+            "properties": {
+              "object": {
+                "$ref": "price.schema.json"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "event_type"
+        ],
+        "properties": {
+          "event_type": {
+            "enum": [
+              "customer.created",
+              "customer.updated"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "customer"
+          },
+          "data": {
+            "properties": {
+              "object": {
+                "$ref": "customer.schema.json"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "event_type"
+        ],
+        "properties": {
+          "event_type": {
+            "enum": [
+              "subscription.created",
+              "subscription.updated",
+              "subscription.canceled"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "subscription"
+          },
+          "data": {
+            "properties": {
+              "object": {
+                "$ref": "subscription.schema.json"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "event_type"
+        ],
+        "properties": {
+          "event_type": {
+            "enum": [
+              "invoice.finalized",
+              "invoice.paid",
+              "invoice.payment_failed",
+              "invoice.voided",
+              "invoice.marked_uncollectible"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "invoice"
+          },
+          "data": {
+            "properties": {
+              "object": {
+                "$ref": "invoice.schema.json"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "event_type"
+        ],
+        "properties": {
+          "event_type": {
+            "enum": [
+              "payment.succeeded",
+              "payment.failed"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "payment"
+          },
+          "data": {
+            "properties": {
+              "object": {
+                "$ref": "payment.schema.json"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "event_type"
+        ],
+        "properties": {
+          "event_type": {
+            "enum": [
+              "refund.created"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "refund"
+          },
+          "data": {
+            "properties": {
+              "object": {
+                "$ref": "refund.schema.json"
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

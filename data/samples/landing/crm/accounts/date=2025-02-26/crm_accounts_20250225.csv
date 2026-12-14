@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at
+ACC-000007,Clear Software 0007,cus_000007,SMB,Hospitality,GB,EMEA,account.owner07@example.com,11-50,false,2025-02-25T05:29:54Z

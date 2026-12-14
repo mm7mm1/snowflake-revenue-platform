@@ -1,0 +1,1 @@
+{"event_id":"use_1dcb606be1b249b6","event_name":"report_created","occurred_at":"2025-08-25T16:37:41Z","received_at":"2025-08-25T16:38:23Z","customer_id":"cus_000006","user_id":"usr_000006_16","properties":{"feature":"reports","duration_ms":2024,"client":{"platform":"web","app_version":"4.19.2"}}}

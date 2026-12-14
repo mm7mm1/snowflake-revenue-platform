@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at,customer_tier
+ACC-000012,Silver Software 0012,cus_000012,MID_MARKET,Education,US,NA,account.owner04@example.com,51-200,true,2025-06-17T19:36:12Z,standard

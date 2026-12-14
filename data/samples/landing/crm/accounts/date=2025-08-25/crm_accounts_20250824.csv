@@ -1,0 +1,3 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at,customer_tier
+ACC-000022,Willow Travel 0022,cus_000022,MID_MARKET,Financial Services,US,NA,account.owner08@example.com,201-1000,false,2025-08-24T21:27:07Z,standard
+ACC-000023,Solar Systems 0023,cus_000023,MID_MARKET,Software,AU,APAC,account.owner02@example.com,201-1000,false,2025-08-24T22:40:27Z,standard

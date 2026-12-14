@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.srp.example.com/billing/invoice.schema.json",
+  "title": "invoice object (spec 2.1.4, 2.1.7)",
+  "description": "Arithmetic invariants (subtotal, totals, amount_remaining) are checked by tests and data quality rules, not by JSON Schema.",
+  "type": "object",
+  "required": ["invoice_id", "customer_id", "subscription_id", "currency", "status",
+               "billing_reason", "invoice_date", "due_date", "period_start", "period_end",
+               "lines", "subtotal", "discount_total", "total", "amount_paid",
+               "amount_remaining", "attempt_count", "next_payment_attempt"],
+  "properties": {
+    "invoice_id": {"type": "string", "pattern": "^in_[A-Za-z0-9]+$"},
+    "customer_id": {"type": "string", "pattern": "^cus_[A-Za-z0-9]+$"},
+    "subscription_id": {"type": "string", "pattern": "^sub_[A-Za-z0-9]+$"},
+    "currency": {"$ref": "common.schema.json#/$defs/currency"},
+    "status": {"enum": ["open", "paid", "void", "uncollectible"]},
+    "billing_reason": {"enum": ["subscription_create", "subscription_cycle", "subscription_update"]},
+    "invoice_date": {"$ref": "common.schema.json#/$defs/timestamp"},
+    "due_date": {"$ref": "common.schema.json#/$defs/timestamp"},
+    "period_start": {"$ref": "common.schema.json#/$defs/timestamp"},
+    "period_end": {"$ref": "common.schema.json#/$defs/timestamp"},
+    "lines": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/line"}},
+    "subtotal": {"$ref": "common.schema.json#/$defs/minor_units"},
+    "discount_total": {"$ref": "common.schema.json#/$defs/minor_units", "minimum": 0},
+    "total": {"$ref": "common.schema.json#/$defs/minor_units"},
+    "amount_paid": {"$ref": "common.schema.json#/$defs/minor_units", "minimum": 0},
+    "amount_remaining": {"$ref": "common.schema.json#/$defs/minor_units"},
+    "attempt_count": {"type": "integer", "minimum": 0, "maximum": 4},
+    "next_payment_attempt": {"$ref": "common.schema.json#/$defs/nullable_timestamp"},
+    "tax_behavior": {"description": "schema_version 2 (optional).", "enum": ["exclusive"]}
+  },
+  "$defs": {
+    "line": {
+      "type": "object",
+      "required": ["line_id", "line_type", "price_id", "plan_code", "quantity", "amount",
+                   "discount_amount", "period_start", "period_end", "description"],
+      "properties": {
+        "line_id": {"$ref": "common.schema.json#/$defs/non_empty_string"},
+        "line_type": {"enum": ["subscription", "proration"]},
+        "price_id": {"$ref": "common.schema.json#/$defs/non_empty_string"},
+        "plan_code": {"$ref": "common.schema.json#/$defs/plan_code"},
+        "quantity": {"type": "integer", "minimum": 1},
+        "amount": {"$ref": "common.schema.json#/$defs/minor_units"},
+        "discount_amount": {"$ref": "common.schema.json#/$defs/minor_units", "minimum": 0},
+        "period_start": {"$ref": "common.schema.json#/$defs/timestamp"},
+        "period_end": {"$ref": "common.schema.json#/$defs/timestamp"},
+        "description": {"type": "string"}
+      }
+    }
+  }
+}

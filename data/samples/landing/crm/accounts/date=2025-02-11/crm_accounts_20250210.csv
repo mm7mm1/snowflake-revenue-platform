@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at
+ACC-000005,Cedar Bakery 0005,cus_000005,MID_MARKET,Logistics,FR,EMEA,account.owner07@example.com,51-200,false,2025-02-10T03:38:06Z

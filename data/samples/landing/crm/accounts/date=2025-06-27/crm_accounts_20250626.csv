@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at,customer_tier
+ACC-000018,Linen Travel 0018,cus_000018,MID_MARKET,Manufacturing,IT,EMEA,account.owner11@example.com,51-200,false,2025-06-26T05:03:02Z,standard

@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.srp.example.com/product/usage_event.schema.json",
+  "title": "Product usage event (spec 2.2)",
+  "description": "Unknown fields are allowed for forward compatibility; required fields and types are enforced.",
+  "type": "object",
+  "required": [
+    "event_id",
+    "event_name",
+    "occurred_at",
+    "received_at",
+    "customer_id",
+    "user_id",
+    "properties"
+  ],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "pattern": "^use_[A-Za-z0-9]+$"
+    },
+    "event_name": {
+      "enum": [
+        "login",
+        "dashboard_viewed",
+        "report_created",
+        "export_run",
+        "api_call"
+      ]
+    },
+    "occurred_at": {
+      "$ref": "../billing/common.schema.json#/$defs/timestamp"
+    },
+    "received_at": {
+      "$ref": "../billing/common.schema.json#/$defs/timestamp"
+    },
+    "customer_id": {
+      "type": "string",
+      "pattern": "^cus_[A-Za-z0-9]+$"
+    },
+    "user_id": {
+      "type": "string",
+      "pattern": "^usr_[A-Za-z0-9_]+$"
+    },
+    "properties": {
+      "type": "object",
+      "properties": {
+        "feature": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "client": {
+          "type": "object",
+          "properties": {
+            "platform": {
+              "enum": [
+                "web",
+                "ios",
+                "android",
+                "api"
+              ]
+            },
+            "app_version": {
+              "type": "string",
+              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+            }
+          }
+        }
+      }
+    }
+  }
+}

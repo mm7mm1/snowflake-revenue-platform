@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at,customer_tier
+ACC-000009,Silver Cartography 0009,cus_000009,MID_MARKET,Education,FR,EMEA,account.owner03@example.com,51-200,false,2025-03-16T02:27:37Z,standard

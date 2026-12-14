@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.srp.example.com/billing/refund.schema.json",
+  "title": "refund object (spec 2.1.6)",
+  "type": "object",
+  "required": ["refund_id", "payment_id", "invoice_id", "customer_id", "amount", "currency",
+               "reason", "refunded_at"],
+  "properties": {
+    "refund_id": {"type": "string", "pattern": "^re_[A-Za-z0-9]+$"},
+    "payment_id": {"type": "string", "pattern": "^py_[A-Za-z0-9]+$"},
+    "invoice_id": {"type": "string", "pattern": "^in_[A-Za-z0-9]+$"},
+    "customer_id": {"type": "string", "pattern": "^cus_[A-Za-z0-9]+$"},
+    "amount": {"$ref": "common.schema.json#/$defs/minor_units", "minimum": 1},
+    "currency": {"$ref": "common.schema.json#/$defs/currency"},
+    "reason": {"enum": ["requested_by_customer", "service_issue", "duplicate", "subscription_canceled"]},
+    "refunded_at": {"$ref": "common.schema.json#/$defs/timestamp"}
+  }
+}

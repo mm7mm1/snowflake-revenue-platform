@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.srp.example.com/billing/customer.schema.json",
+  "title": "customer object (spec 2.1.2)",
+  "type": "object",
+  "required": ["customer_id", "crm_account_id", "email", "name", "currency", "country_code",
+               "created_at"],
+  "properties": {
+    "customer_id": {"type": "string", "pattern": "^cus_[A-Za-z0-9]+$"},
+    "crm_account_id": {"type": ["string", "null"], "pattern": "^ACC-[A-Z0-9]+$"},
+    "email": {
+      "description": "Synthetic data only: any domain other than example.com is rejected.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._%+-]+@example\\.com$"
+    },
+    "name": {"$ref": "common.schema.json#/$defs/non_empty_string"},
+    "currency": {"$ref": "common.schema.json#/$defs/currency"},
+    "country_code": {"type": "string", "pattern": "^[A-Z]{2}$"},
+    "created_at": {"$ref": "common.schema.json#/$defs/timestamp"}
+  }
+}

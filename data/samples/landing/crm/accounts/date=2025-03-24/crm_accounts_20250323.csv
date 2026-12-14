@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at,customer_tier
+ACC-000010,Upland Cartography 0010,cus_000010,SMB,Financial Services,CA,NA,account.owner07@example.com,11-50,false,2025-03-23T15:15:52Z,standard

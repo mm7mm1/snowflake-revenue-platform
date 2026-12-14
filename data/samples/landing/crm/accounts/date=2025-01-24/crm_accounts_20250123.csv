@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at
+ACC-000003,Upland Biotech 0003,cus_000003,MID_MARKET,Logistics,DE,EMEA,account.owner09@example.com,51-200,false,2025-01-23T12:35:10Z
