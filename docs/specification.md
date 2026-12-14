@@ -301,10 +301,28 @@ CDC rules (identical in Snowflake and the local simulation):
    simulation-only `_RAW_SEQ` column on the two event RAW tables).
 2. Parse with `TRY_PARSE_JSON(RAW_LINE)`; NULL results -> `QUARANTINE.<SOURCE>_REJECTED`
    with `ERROR_CODE = 'INVALID_JSON'`.
-3. Contract validation (required envelope fields present, known `event_type`, ISO
-   timestamps parse, currency in USD/EUR/GBP, quantities > 0, amounts are integers,
-   refund amount > 0) -> failures quarantined with `ERROR_CODE = 'CONTRACT_VIOLATION'` and an
-   `ERROR_DETAIL`.
+3. Contract validation -> failures quarantined with `ERROR_CODE = 'CONTRACT_VIOLATION'` and an
+   `ERROR_DETAIL` naming the first failed rule. The rule set below is the CDC gate; it covers
+   every field the models depend on and must stay at least as strict as the JSON Schemas in
+   `contracts/` for those fields. Snowflake SQL and the local simulation implement the same
+   list; a parity test mutates one field per rule and requires both the JSON Schema and the
+   local gate to reject it. "int" means an integer JSON number (`4900.0` is rejected).
+
+   | Scope | Rules |
+   |-------|-------|
+   | envelope | `event_id`, `entity_id` non-empty strings; `event_type` in the 15 known types; `entity_type` matches the type table in 2.1; `occurred_at`, `emitted_at` ISO-8601 UTC; `entity_version` int >= 1; `schema_version` in (1, 2); key `supersedes_event_id` present (null or string); `data.object` is an object |
+   | price | `price_id`, `plan_code` in the plan table; `billing_interval` in (month, year); `currency` in (USD, EUR, GBP); `unit_amount` int >= 0; `active` boolean |
+   | customer | `customer_id`; `currency` in (USD, EUR, GBP); `created_at` ISO-8601 |
+   | subscription | `subscription_id`, `customer_id`; `status` in (trialing, active, past_due, canceled); `currency` in (USD, EUR, GBP); `items` non-empty array; every item: `price_id`, `billing_interval` in (month, year) and equal across items, `unit_amount` int >= 0, `quantity` int >= 1; `discount` null or {`percent_off` int 1..100, `duration` in (forever, repeating), `start` ISO-8601, `end` null or ISO-8601 > `start`}; `cancellation_reason` null or in (customer_request, payment_failed, trial_expired); `current_period_start` < `current_period_end` |
+   | invoice | `invoice_id`, `customer_id`; `currency` in (USD, EUR, GBP); `status` in (open, paid, void, uncollectible); `lines` array; every line: `amount` int, `discount_amount` int >= 0, `period_start` <= `period_end`; `total`, `amount_paid` int, `amount_paid` >= 0 |
+   | payment | `payment_id`, `invoice_id`; `amount` int > 0; `currency` in (USD, EUR, GBP); `status` in (succeeded, failed); `attempt_number` int 1..4 |
+   | refund | `refund_id`, `payment_id`; `amount` int > 0; `currency` in (USD, EUR, GBP) |
+   | usage event | `event_id`, `customer_id` non-empty; `event_name` in the list of 2.2; `occurred_at` ISO-8601 |
+
+   A record that is wrong but passes the gate (for example a valid but incorrect price) is
+   corrected by the provider with a superseding event, or retracted by an operator with
+   `OPS.SP_RETRACT_EVENT`, which moves the CLEAN row to quarantine (`RETRACTED`) and logs it
+   in `OPS.EVENT_RETRACTIONS` so downstream incremental models reprocess its dates.
 4. Within the batch keep the first copy per `event_id` ordered by
    `(_INGESTED_AT, _SOURCE_FILE, _SOURCE_FILE_ROW_NUMBER)`.
 5. `MERGE` into CLEAN on `EVENT_ID`: insert when not matched; never update. If matched and
@@ -314,10 +332,25 @@ CDC rules (identical in Snowflake and the local simulation):
 6. Steps 1-5 plus an `OPS.CDC_RUNS` audit row commit in one transaction. A failure rolls back
    everything, including the stream offset, so a retry reprocesses the same rows.
 
+RAW row identity is `(_LOAD_BATCH_ID, _SOURCE_FILE, _SOURCE_FILE_ROW_NUMBER)`; CLEAN and
+QUARANTINE carry all three columns. Accounting invariant (tested): every RAW row is exactly
+one of inserted into CLEAN, duplicate of an `event_id` already in CLEAN, or quarantined, keyed
+by the full RAW row identity. Quarantine inserts are idempotent per RAW row identity and error
+code (reprocessing the same RAW row after stream recovery does not duplicate them); reloading a
+file with `FORCE` creates new RAW rows and therefore new quarantine records, which monitoring
+counts by distinct `(_SOURCE_FILE, _SOURCE_FILE_ROW_NUMBER, SHA2(RAW_LINE))`. A replay inserts
+the corrected line into RAW with `_LOAD_BATCH_ID = 'replay-<id>'`, the original file and row
+number, and `_REPLAY_OF_QUARANTINE_ID`; the original quarantine record is kept with
+`RESOLUTION = 'REPLAYED'`.
+
 `QUARANTINE.BILLING_EVENTS_REJECTED` / `QUARANTINE.PRODUCT_USAGE_EVENTS_REJECTED`:
-`RAW_LINE`, `ERROR_CODE`, `ERROR_DETAIL`, `EVENT_ID` (nullable), `_SOURCE_FILE`,
+`QUARANTINE_ID` (SHA2 of `_LOAD_BATCH_ID|_SOURCE_FILE|_SOURCE_FILE_ROW_NUMBER|ERROR_CODE`,
+the idempotency key), `RAW_LINE`, `ERROR_CODE` (`INVALID_JSON`, `CONTRACT_VIOLATION`,
+`PAYLOAD_CONFLICT`, `RETRACTED`), `ERROR_DETAIL`, `EVENT_ID` (nullable), `_SOURCE_FILE`,
 `_SOURCE_FILE_ROW_NUMBER`, `_LOAD_BATCH_ID`, `_CDC_BATCH_ID`, `QUARANTINED_AT`,
-`RESOLVED_AT` (nullable), `RESOLUTION` (nullable).
+`RESOLVED_AT` (nullable), `RESOLUTION` (nullable: `REPLAYED`, `DISMISSED`).
+RAW event tables additionally carry nullable `_REPLAY_OF_QUARANTINE_ID`; CLEAN tables carry
+`_LOAD_BATCH_ID`.
 
 ### 3.3 OPS tables
 - `OPS.INGESTION_BATCHES`: `BATCH_ID`, `SOURCE`, `STARTED_AT`, `FINISHED_AT`, `STATUS`
