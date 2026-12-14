@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Generated data (samples under data/samples are committed)
+data/landing/
+data/truth/
+data/local/
+data/runs/
+
+# dbt
+dbt/target/
+dbt/dbt_packages/
+dbt/logs/
+logs/
+.user.yml
+
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+*.auto.tfvars
+terraform.tfvars
+!terraform.tfvars.example
+.terraform.tfstate.lock.info
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.p8
+*.pem
+*.key
+rsa_key*
+connections.toml
+config.toml
+profiles.local.yml
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
