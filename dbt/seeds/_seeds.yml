@@ -1,0 +1,42 @@
+seeds:
+  - name: fx_planning_rates
+    description: >
+      Constant-currency planning rates used for all MRR metrics (specification 5). Changing
+      a rate restates MRR history and requires a full refresh of
+      fct_daily_subscription_snapshot.
+    config:
+      column_types:
+        currency: varchar
+        rate_to_usd: decimal(38, 6)
+    columns:
+      - name: currency
+        description: ISO 4217 currency code.
+        data_tests:
+          - unique
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["USD", "EUR", "GBP"]
+      - name: rate_to_usd
+        description: USD per one unit of the currency.
+        data_tests:
+          - not_null
+
+  - name: schema_expected_keys
+    description: >
+      Contract baseline for schema drift detection: the keys of each billing entity object
+      (data.object), of the event envelopes, and the CRM CSV columns as of schema_version 1.
+      Additive changes (schema_version 2 fields, the CRM customer_tier column) are expected
+      to appear in dq_schema_drift as new keys until this baseline is reviewed and updated.
+    config:
+      column_types:
+        source_name: varchar
+        entity_type: varchar
+        key_name: varchar
+    columns:
+      - name: source_name
+        description: billing_events, product_usage_events or crm_accounts.
+      - name: entity_type
+        description: Billing entity type, 'envelope' for top-level event keys, 'columns' for CSV columns.
+      - name: key_name
+        description: Expected key or column name (lower case).

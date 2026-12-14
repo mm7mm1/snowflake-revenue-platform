@@ -327,8 +327,7 @@ CDC rules (identical in Snowflake and the local simulation):
   `FILE_CONTENT_KEY`, `STATUS` (`LOADED`|`SKIPPED_ALREADY_LOADED`|`LOAD_FAILED`),
   `ROWS_PARSED`, `ROWS_LOADED`, `FIRST_ERROR`, `LOGGED_AT`.
 - `OPS.CDC_RUNS`: `CDC_BATCH_ID`, `SOURCE`, `STARTED_AT`, `FINISHED_AT`, `ROWS_READ`,
-  `ROWS_INSERTED`, `ROWS_DUPLICATE`, `ROWS_QUARANTINED`, `STATUS`, `ERROR_MESSAGE` (nullable,
-  set for `FAILED` runs).
+  `ROWS_INSERTED`, `ROWS_DUPLICATE`, `ROWS_QUARANTINED`, `STATUS`.
 - `OPS.DBT_RUN_RESULTS`: written by a dbt `on-run-end` hook.
 
 Error classes for pipeline failures: `SOURCE_MISSING`, `LOAD_FAILED`, `CDC_FAILED`,

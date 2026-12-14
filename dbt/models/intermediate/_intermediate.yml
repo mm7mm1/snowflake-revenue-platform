@@ -1,0 +1,197 @@
+models:
+  - name: int_fx_daily_rates
+    description: Spot rate per currency and calendar day, forward filled over weekends; USD = 1.
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["date_day", "currency"]
+    columns:
+      - name: rate_to_usd
+        data_tests: [not_null]
+      - name: source_rate_date
+        description: rate_date of the published rate used (earlier than date_day when forward filled).
+
+  - name: int_subscription_versions
+    description: >
+      Effective subscription state history: one row per non-superseded subscription event,
+      excluding lower entity_versions that share an occurred_at with a higher one (never
+      visible as state). Valid over [valid_from, valid_to).
+    columns:
+      - name: subscription_key
+        description: md5(subscription_id, entity_version).
+        data_tests: [unique, not_null]
+      - name: interval_months
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [1, 12]
+                quote: false
+
+  - name: int_subscription_version_items
+    description: Items of each effective subscription version with the planning rate.
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["subscription_key", "item_index"]
+    columns:
+      - name: planning_rate_to_usd
+        description: Every subscription currency must have a planning rate, otherwise MRR would silently drop.
+        data_tests: [not_null]
+
+  - name: int_subscription_month_end_states
+    description: >
+      Subscription state and MRR at each month end (spec 5.1), computed from version history
+      independently of the incremental daily snapshot.
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["subscription_id", "month_start"]
+    columns:
+      - name: mrr_usd
+        description: "{{ doc('mrr_usd') }}"
+        data_tests: [not_null]
+      - name: valuation_date
+        description: "{{ doc('month_end_valuation') }}"
+
+  - name: int_customer_month_end_mrr
+    description: >
+      customer_mrr(m): every month from the customer's first subscription event to the
+      as_of month, including zero months. Compared with data/truth/customer_month_end_mrr.csv.
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["customer_id", "month_start"]
+    columns:
+      - name: customer_id
+        data_tests: [not_null]
+      - name: mrr_usd
+        description: "{{ doc('mrr_usd') }}"
+        data_tests: [not_null]
+
+  - name: int_mrr_movements
+    description: MRR movements per customer and month (spec 5.2).
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["customer_id", "month_start"]
+    columns:
+      - name: movement_type
+        description: "{{ doc('mrr_movement_type') }}"
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["new", "reactivation", "expansion", "contraction", "churn", "flat", "inactive"]
+      - name: churn_type
+        description: "{{ doc('churn_type') }}"
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["voluntary", "involuntary"]
+
+unit_tests:
+  - name: test_int_mrr_movements_classification
+    description: >
+      One customer per movement type: new, expansion, contraction, voluntary churn,
+      involuntary churn (all previously active subscriptions ended payment_failed),
+      mixed-reason churn (counts as voluntary), and churn followed by reactivation.
+    model: int_mrr_movements
+    given:
+      - input: ref('int_customer_month_end_mrr')
+        rows:
+          - {customer_id: c_new, month_start: 2024-01-01, mrr_usd: 100}
+          - {customer_id: c_exp, month_start: 2024-01-01, mrr_usd: 100}
+          - {customer_id: c_exp, month_start: 2024-02-01, mrr_usd: 150}
+          - {customer_id: c_con, month_start: 2024-01-01, mrr_usd: 100}
+          - {customer_id: c_con, month_start: 2024-02-01, mrr_usd: 60}
+          - {customer_id: c_vol, month_start: 2024-01-01, mrr_usd: 100}
+          - {customer_id: c_vol, month_start: 2024-02-01, mrr_usd: 0}
+          - {customer_id: c_inv, month_start: 2024-01-01, mrr_usd: 100}
+          - {customer_id: c_inv, month_start: 2024-02-01, mrr_usd: 0}
+          - {customer_id: c_mix, month_start: 2024-01-01, mrr_usd: 200}
+          - {customer_id: c_mix, month_start: 2024-02-01, mrr_usd: 0}
+          - {customer_id: c_react, month_start: 2024-01-01, mrr_usd: 0}
+          - {customer_id: c_react, month_start: 2024-02-01, mrr_usd: 90}
+          - {customer_id: c_react, month_start: 2024-03-01, mrr_usd: 0}
+          - {customer_id: c_react, month_start: 2024-04-01, mrr_usd: 80}
+      - input: ref('int_subscription_month_end_states')
+        rows:
+          - {subscription_id: s_vol, customer_id: c_vol, month_start: 2024-01-01, status: active, cancellation_reason: null, is_mrr_contributing: true}
+          - {subscription_id: s_vol, customer_id: c_vol, month_start: 2024-02-01, status: canceled, cancellation_reason: customer_request, is_mrr_contributing: false}
+          - {subscription_id: s_inv, customer_id: c_inv, month_start: 2024-01-01, status: past_due, cancellation_reason: null, is_mrr_contributing: true}
+          - {subscription_id: s_inv, customer_id: c_inv, month_start: 2024-02-01, status: canceled, cancellation_reason: payment_failed, is_mrr_contributing: false}
+          - {subscription_id: s_mix_1, customer_id: c_mix, month_start: 2024-01-01, status: active, cancellation_reason: null, is_mrr_contributing: true}
+          - {subscription_id: s_mix_1, customer_id: c_mix, month_start: 2024-02-01, status: canceled, cancellation_reason: payment_failed, is_mrr_contributing: false}
+          - {subscription_id: s_mix_2, customer_id: c_mix, month_start: 2024-01-01, status: active, cancellation_reason: null, is_mrr_contributing: true}
+          - {subscription_id: s_mix_2, customer_id: c_mix, month_start: 2024-02-01, status: canceled, cancellation_reason: customer_request, is_mrr_contributing: false}
+          - {subscription_id: s_react_1, customer_id: c_react, month_start: 2024-01-01, status: trialing, cancellation_reason: null, is_mrr_contributing: false}
+          - {subscription_id: s_react_1, customer_id: c_react, month_start: 2024-02-01, status: active, cancellation_reason: null, is_mrr_contributing: true}
+          - {subscription_id: s_react_1, customer_id: c_react, month_start: 2024-03-01, status: canceled, cancellation_reason: payment_failed, is_mrr_contributing: false}
+          - {subscription_id: s_react_1, customer_id: c_react, month_start: 2024-04-01, status: canceled, cancellation_reason: payment_failed, is_mrr_contributing: false}
+          - {subscription_id: s_react_2, customer_id: c_react, month_start: 2024-04-01, status: active, cancellation_reason: null, is_mrr_contributing: true}
+    expect:
+      rows:
+        - {customer_id: c_new, month_start: 2024-01-01, movement_type: new, churn_type: null, opening_mrr_usd: 0, new_mrr_usd: 100, reactivation_mrr_usd: 0, expansion_mrr_usd: 0, contraction_mrr_usd: 0, churned_mrr_usd: 0, involuntary_churned_mrr_usd: 0, closing_mrr_usd: 100}
+        - {customer_id: c_exp, month_start: 2024-01-01, movement_type: new, churn_type: null, opening_mrr_usd: 0, new_mrr_usd: 100, reactivation_mrr_usd: 0, expansion_mrr_usd: 0, contraction_mrr_usd: 0, churned_mrr_usd: 0, involuntary_churned_mrr_usd: 0, closing_mrr_usd: 100}
+        - {customer_id: c_exp, month_start: 2024-02-01, movement_type: expansion, churn_type: null, opening_mrr_usd: 100, new_mrr_usd: 0, reactivation_mrr_usd: 0, expansion_mrr_usd: 50, contraction_mrr_usd: 0, churned_mrr_usd: 0, involuntary_churned_mrr_usd: 0, closing_mrr_usd: 150}
+        - {customer_id: c_con, month_start: 2024-01-01, movement_type: new, churn_type: null, opening_mrr_usd: 0, new_mrr_usd: 100, reactivation_mrr_usd: 0, expansion_mrr_usd: 0, contraction_mrr_usd: 0, churned_mrr_usd: 0, involuntary_churned_mrr_usd: 0, closing_mrr_usd: 100}
+        - {customer_id: c_con, month_start: 2024-02-01, movement_type: contraction, churn_type: null, opening_mrr_usd: 100, new_mrr_usd: 0, reactivation_mrr_usd: 0, expansion_mrr_usd: 0, contraction_mrr_usd: 40, churned_mrr_usd: 0, involuntary_churned_mrr_usd: 0, closing_mrr_usd: 60}
+        - {customer_id: c_vol, month_start: 2024-01-01, movement_type: new, churn_type: null, opening_mrr_usd: 0, new_mrr_usd: 100, reactivation_mrr_usd: 0, expansion_mrr_usd: 0, contraction_mrr_usd: 0, churned_mrr_usd: 0, involuntary_churned_mrr_usd: 0, closing_mrr_usd: 100}
+        - {customer_id: c_vol, month_start: 2024-02-01, movement_type: churn, churn_type: voluntary, opening_mrr_usd: 100, new_mrr_usd: 0, reactivation_mrr_usd: 0, expansion_mrr_usd: 0, contraction_mrr_usd: 0, churned_mrr_usd: 100, involuntary_churned_mrr_usd: 0, closing_mrr_usd: 0}
+        - {customer_id: c_inv, month_start: 2024-01-01, movement_type: new, churn_type: null, opening_mrr_usd: 0, new_mrr_usd: 100, reactivation_mrr_usd: 0, expansion_mrr_usd: 0, contraction_mrr_usd: 0, churned_mrr_usd: 0, involuntary_churned_mrr_usd: 0, closing_mrr_usd: 100}
+        - {customer_id: c_inv, month_start: 2024-02-01, movement_type: churn, churn_type: involuntary, opening_mrr_usd: 100, new_mrr_usd: 0, reactivation_mrr_usd: 0, expansion_mrr_usd: 0, contraction_mrr_usd: 0, churned_mrr_usd: 100, involuntary_churned_mrr_usd: 100, closing_mrr_usd: 0}
+        - {customer_id: c_mix, month_start: 2024-01-01, movement_type: new, churn_type: null, opening_mrr_usd: 0, new_mrr_usd: 200, reactivation_mrr_usd: 0, expansion_mrr_usd: 0, contraction_mrr_usd: 0, churned_mrr_usd: 0, involuntary_churned_mrr_usd: 0, closing_mrr_usd: 200}
+        - {customer_id: c_mix, month_start: 2024-02-01, movement_type: churn, churn_type: voluntary, opening_mrr_usd: 200, new_mrr_usd: 0, reactivation_mrr_usd: 0, expansion_mrr_usd: 0, contraction_mrr_usd: 0, churned_mrr_usd: 200, involuntary_churned_mrr_usd: 0, closing_mrr_usd: 0}
+        - {customer_id: c_react, month_start: 2024-01-01, movement_type: inactive, churn_type: null, opening_mrr_usd: 0, new_mrr_usd: 0, reactivation_mrr_usd: 0, expansion_mrr_usd: 0, contraction_mrr_usd: 0, churned_mrr_usd: 0, involuntary_churned_mrr_usd: 0, closing_mrr_usd: 0}
+        - {customer_id: c_react, month_start: 2024-02-01, movement_type: new, churn_type: null, opening_mrr_usd: 0, new_mrr_usd: 90, reactivation_mrr_usd: 0, expansion_mrr_usd: 0, contraction_mrr_usd: 0, churned_mrr_usd: 0, involuntary_churned_mrr_usd: 0, closing_mrr_usd: 90}
+        - {customer_id: c_react, month_start: 2024-03-01, movement_type: churn, churn_type: involuntary, opening_mrr_usd: 90, new_mrr_usd: 0, reactivation_mrr_usd: 0, expansion_mrr_usd: 0, contraction_mrr_usd: 0, churned_mrr_usd: 90, involuntary_churned_mrr_usd: 90, closing_mrr_usd: 0}
+        - {customer_id: c_react, month_start: 2024-04-01, movement_type: reactivation, churn_type: null, opening_mrr_usd: 0, new_mrr_usd: 0, reactivation_mrr_usd: 80, expansion_mrr_usd: 0, contraction_mrr_usd: 0, churned_mrr_usd: 0, involuntary_churned_mrr_usd: 0, closing_mrr_usd: 80}
+
+  - name: test_int_subscription_month_end_states_discount_window
+    description: >
+      Discount interval [start, end) evaluated just before t_d = month end + 1 day.
+      s_welcome: WELCOME20 2024-03-01 .. 2024-06-01 discounts March, April, May (spec 5.1).
+      s_boundary: discount starting exactly at t_d of March is not applied in March; ending
+      exactly at t_d of April still applies in April. s_annual: PARTNER10 forever on an annual
+      EUR plan from mid-March, annual normalisation and planning rate 1.08.
+    model: int_subscription_month_end_states
+    overrides:
+      vars:
+        as_of_date: "2024-07-31"
+    given:
+      - input: source('clean', 'billing_events')
+        rows: []
+      - input: ref('dim_date')
+        rows:
+          - {date_day: 2024-03-01, month_start: 2024-03-01, month_end_date: 2024-03-31}
+          - {date_day: 2024-04-01, month_start: 2024-04-01, month_end_date: 2024-04-30}
+          - {date_day: 2024-05-01, month_start: 2024-05-01, month_end_date: 2024-05-31}
+          - {date_day: 2024-06-01, month_start: 2024-06-01, month_end_date: 2024-06-30}
+          - {date_day: 2024-07-01, month_start: 2024-07-01, month_end_date: 2024-07-31}
+      - input: ref('int_subscription_versions')
+        rows:
+          - {subscription_key: k_welcome, subscription_id: s_welcome, customer_id: c1, valid_from: "2024-03-01 00:00:00", valid_to: null, status: active, currency: USD}
+          - {subscription_key: k_boundary, subscription_id: s_boundary, customer_id: c2, valid_from: "2024-03-10 08:00:00", valid_to: null, status: active, currency: USD}
+          - {subscription_key: k_annual, subscription_id: s_annual, customer_id: c3, valid_from: "2024-03-15 10:00:00", valid_to: null, status: active, currency: EUR}
+      - input: ref('int_subscription_version_items')
+        rows:
+          - {subscription_key: k_welcome, unit_amount: 10000, quantity: 1, interval_months: 1, discount_percent_off: 20, discount_start: "2024-03-01 00:00:00", discount_end: "2024-06-01 00:00:00", planning_rate_to_usd: 1.000000}
+          - {subscription_key: k_boundary, unit_amount: 4900, quantity: 3, interval_months: 1, discount_percent_off: 50, discount_start: "2024-04-01 00:00:00", discount_end: "2024-05-01 00:00:00", planning_rate_to_usd: 1.000000}
+          - {subscription_key: k_annual, unit_amount: 120000, quantity: 1, interval_months: 12, discount_percent_off: 10, discount_start: "2024-03-15 10:00:00", discount_end: null, planning_rate_to_usd: 1.080000}
+    expect:
+      rows:
+        - {subscription_id: s_welcome, month_start: 2024-03-01, mrr_usd: 80.000000}
+        - {subscription_id: s_welcome, month_start: 2024-04-01, mrr_usd: 80.000000}
+        - {subscription_id: s_welcome, month_start: 2024-05-01, mrr_usd: 80.000000}
+        - {subscription_id: s_welcome, month_start: 2024-06-01, mrr_usd: 100.000000}
+        - {subscription_id: s_welcome, month_start: 2024-07-01, mrr_usd: 100.000000}
+        - {subscription_id: s_boundary, month_start: 2024-03-01, mrr_usd: 147.000000}
+        - {subscription_id: s_boundary, month_start: 2024-04-01, mrr_usd: 73.500000}
+        - {subscription_id: s_boundary, month_start: 2024-05-01, mrr_usd: 147.000000}
+        - {subscription_id: s_boundary, month_start: 2024-06-01, mrr_usd: 147.000000}
+        - {subscription_id: s_boundary, month_start: 2024-07-01, mrr_usd: 147.000000}
+        - {subscription_id: s_annual, month_start: 2024-03-01, mrr_usd: 97.200000}
+        - {subscription_id: s_annual, month_start: 2024-04-01, mrr_usd: 97.200000}
+        - {subscription_id: s_annual, month_start: 2024-05-01, mrr_usd: 97.200000}
+        - {subscription_id: s_annual, month_start: 2024-06-01, mrr_usd: 97.200000}
+        - {subscription_id: s_annual, month_start: 2024-07-01, mrr_usd: 97.200000}

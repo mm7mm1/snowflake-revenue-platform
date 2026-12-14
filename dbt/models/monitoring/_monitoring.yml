@@ -1,0 +1,112 @@
+models:
+  - name: dq_daily_volume_anomaly
+    description: "Daily event volume per source by business date vs the trailing median."
+    columns:
+      - name: source_name
+      - name: event_date
+      - name: event_count
+      - name: history_days
+      - name: trailing_median
+      - name: ratio_to_median
+      - name: is_anomaly
+        description: "Outside [lower_ratio, upper_ratio] x trailing median with enough history."
+        data_tests:
+          - expression_is_true:
+              arguments:
+                expression: "not is_anomaly"
+              config:
+                severity: warn
+
+  - name: dq_duplicate_rates
+    description: "Per delivered file: RAW lines vs CLEAN rows vs quarantined vs duplicates."
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["source_name", "source_file"]
+    columns:
+      - name: source_name
+      - name: source_file
+      - name: ingested_at
+      - name: raw_lines
+      - name: clean_rows
+      - name: quarantined_lines
+      - name: duplicate_lines
+        description: "RAW lines dropped by event_id dedup; negative would mean CLEAN rows without a RAW line."
+        data_tests:
+          - expression_is_true:
+              arguments:
+                expression: "duplicate_lines >= 0"
+      - name: duplicate_rate
+
+  - name: dq_schema_drift
+    description: "Observed JSON keys / CSV columns vs the schema_version 1 baseline (seed schema_expected_keys)."
+    columns:
+      - name: source_name
+      - name: entity_type
+      - name: key_name
+      - name: is_expected
+      - name: is_observed
+      - name: observed_events
+      - name: first_seen_at
+      - name: last_seen_at
+      - name: first_schema_version
+      - name: drift_status
+        description: "expected | new_key (additive drift, warn) | missing_key (expected key absent from all events of an observed entity, error) | entity_not_observed."
+        data_tests:
+          - expression_is_true:
+              arguments:
+                expression: "drift_status <> 'new_key'"
+              config:
+                severity: warn
+          - expression_is_true:
+              arguments:
+                expression: "drift_status <> 'missing_key'"
+
+  - name: dq_quarantine_summary
+    description: "Quarantined records by source, error code and day."
+    columns:
+      - name: source_name
+      - name: error_code
+        description: "PAYLOAD_CONFLICT (same event_id, different content) is surfaced as a warning because the provider contract says duplicates are identical."
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["INVALID_JSON", "CONTRACT_VIOLATION", "PAYLOAD_CONFLICT"]
+          - expression_is_true:
+              arguments:
+                expression: "error_code <> 'PAYLOAD_CONFLICT'"
+              config:
+                severity: warn
+      - name: quarantine_date
+      - name: rejected_records
+      - name: unresolved_records
+      - name: first_quarantined_at
+      - name: last_quarantined_at
+
+  - name: dq_cash_reconciliation_monthly
+    description: "Invoice header vs lines vs payments by invoice month and currency, in exact minor units. Any mismatch is an error (financial identity)."
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["month_start", "currency"]
+    columns:
+      - name: month_start
+        description: "First day of the month."
+      - name: currency
+        description: "ISO 4217 currency of the amounts in local currency."
+      - name: invoices
+      - name: invoice_subtotal_minor
+      - name: invoice_discount_minor
+      - name: invoice_total_minor
+      - name: lines_amount_minor
+      - name: lines_discount_minor
+      - name: invoice_amount_paid_minor
+      - name: succeeded_payments_minor
+      - name: header_identity_diff_minor
+      - name: lines_vs_header_diff_minor
+      - name: payments_vs_amount_paid_diff_minor
+      - name: mismatched_invoices
+        data_tests:
+          - expression_is_true:
+              arguments:
+                expression: "mismatched_invoices = 0"

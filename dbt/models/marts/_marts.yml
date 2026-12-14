@@ -1,0 +1,341 @@
+models:
+  - name: mart_mrr_monthly
+    description: "Monthly MRR bridge, customer counts and retention rates."
+    columns:
+      - name: month_start
+        data_type: date
+        description: "First day of the month."
+        constraints:
+          - type: not_null
+          - type: primary_key
+      - name: valuation_date
+        data_type: date
+        description: "{{ doc('month_end_valuation') }}"
+      - name: is_complete_month
+        data_type: boolean
+      - name: opening_mrr_usd
+        data_type: decimal(38,6)
+        description: "MRR at the previous month end (0 in the customer's first month)."
+      - name: new_mrr_usd
+        data_type: decimal(38,6)
+        description: "MRR of customers new this month."
+      - name: reactivation_mrr_usd
+        data_type: decimal(38,6)
+        description: "MRR of customers returning after an earlier month end with MRR."
+      - name: expansion_mrr_usd
+        data_type: decimal(38,6)
+        description: "Increase of MRR of existing customers."
+      - name: contraction_mrr_usd
+        data_type: decimal(38,6)
+        description: "Decrease (positive number) of MRR of customers who keep some MRR."
+      - name: churned_mrr_usd
+        data_type: decimal(38,6)
+        description: "Opening MRR of customers whose closing MRR is 0."
+      - name: voluntary_churned_mrr_usd
+        data_type: decimal(38,6)
+        description: "Churned MRR with churn_type voluntary."
+      - name: involuntary_churned_mrr_usd
+        data_type: decimal(38,6)
+        description: "Churned MRR with churn_type involuntary."
+      - name: closing_mrr_usd
+        data_type: decimal(38,6)
+        description: "MRR at this month end."
+      - name: closing_arr_usd
+        data_type: decimal(38,6)
+        description: "{{ doc('arr_usd') }}"
+      - name: opening_customers
+        data_type: bigint
+      - name: closing_customers
+        data_type: bigint
+      - name: new_customers
+        data_type: bigint
+      - name: reactivated_customers
+        data_type: bigint
+      - name: churned_customers
+        data_type: bigint
+      - name: voluntary_churned_customers
+        data_type: bigint
+      - name: involuntary_churned_customers
+        data_type: bigint
+      - name: logo_churn_rate
+        data_type: decimal(38,6)
+        description: "{{ doc('logo_churn_rate') }}"
+      - name: gross_revenue_retention
+        data_type: decimal(38,6)
+        description: "{{ doc('gross_revenue_retention') }}"
+      - name: net_revenue_retention
+        data_type: decimal(38,6)
+        description: "{{ doc('net_revenue_retention') }}"
+      - name: trailing_12m_net_revenue_retention
+        data_type: decimal(38,6)
+        description: "{{ doc('trailing_12m_nrr') }}"
+      - name: trailing_12m_gross_revenue_retention
+        data_type: decimal(38,6)
+        description: "{{ doc('trailing_12m_grr') }}"
+
+  - name: mart_mrr_movements
+    description: "Customer x month MRR movements with point-in-time customer attributes."
+    constraints:
+      - type: primary_key
+        columns: ["customer_id", "month_start"]
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["customer_id", "month_start"]
+    columns:
+      - name: customer_id
+        data_type: varchar
+        description: "Billing customer id (natural key)."
+        constraints:
+          - type: not_null
+      - name: month_start
+        data_type: date
+        description: "First day of the month."
+        constraints:
+          - type: not_null
+      - name: valuation_date
+        data_type: date
+        description: "{{ doc('month_end_valuation') }}"
+      - name: customer_key
+        data_type: varchar
+        description: "{{ doc('customer_key') }}"
+        data_tests:
+          - relationships:
+              arguments:
+                to: "ref('dim_customer')"
+                field: "customer_key"
+      - name: segment
+        data_type: varchar
+        description: "CRM segment valid at the time; UNKNOWN without CRM data."
+      - name: region
+        data_type: varchar
+        description: "CRM region valid at the time; UNKNOWN without CRM data. Row access policy column on mart_account_health."
+      - name: country_code
+        data_type: varchar
+        description: "ISO-3166 alpha-2 (billing first, CRM as fallback)."
+      - name: movement_type
+        data_type: varchar
+        description: "{{ doc('mrr_movement_type') }}"
+      - name: churn_type
+        data_type: varchar
+        description: "{{ doc('churn_type') }}"
+      - name: opening_mrr_usd
+        data_type: decimal(38,6)
+        description: "MRR at the previous month end (0 in the customer's first month)."
+      - name: new_mrr_usd
+        data_type: decimal(38,6)
+        description: "MRR of customers new this month."
+      - name: reactivation_mrr_usd
+        data_type: decimal(38,6)
+        description: "MRR of customers returning after an earlier month end with MRR."
+      - name: expansion_mrr_usd
+        data_type: decimal(38,6)
+        description: "Increase of MRR of existing customers."
+      - name: contraction_mrr_usd
+        data_type: decimal(38,6)
+        description: "Decrease (positive number) of MRR of customers who keep some MRR."
+      - name: churned_mrr_usd
+        data_type: decimal(38,6)
+        description: "Opening MRR of customers whose closing MRR is 0."
+      - name: voluntary_churned_mrr_usd
+        data_type: decimal(38,6)
+        description: "Churned MRR with churn_type voluntary."
+      - name: involuntary_churned_mrr_usd
+        data_type: decimal(38,6)
+        description: "Churned MRR with churn_type involuntary."
+      - name: closing_mrr_usd
+        data_type: decimal(38,6)
+        description: "MRR at this month end."
+
+  - name: mart_customer_retention
+    description: "Cohort month x months since cohort: logo and net revenue retention (spec 5.3)."
+    constraints:
+      - type: primary_key
+        columns: ["cohort_month", "months_since_cohort"]
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["cohort_month", "months_since_cohort"]
+    columns:
+      - name: cohort_month
+        data_type: date
+        description: "Month of the customer's first month end with MRR > 0."
+        constraints:
+          - type: not_null
+      - name: months_since_cohort
+        data_type: integer
+        constraints:
+          - type: not_null
+      - name: cohort_customers
+        data_type: bigint
+      - name: cohort_starting_mrr_usd
+        data_type: decimal(38,6)
+      - name: retained_customers
+        data_type: bigint
+      - name: mrr_usd
+        data_type: decimal(38,6)
+        description: "{{ doc('mrr_usd') }}"
+      - name: logo_retention_rate
+        data_type: decimal(38,6)
+      - name: net_revenue_retention_rate
+        data_type: decimal(38,6)
+
+  - name: mart_revenue_summary_monthly
+    description: "Contracted (MRR/ARR, constant currency) vs invoiced vs collected vs refunds vs recognized (USD at spot) per month. The columns measure different things and are not expected to reconcile to each other."
+    columns:
+      - name: month_start
+        data_type: date
+        description: "First day of the month."
+        constraints:
+          - type: not_null
+          - type: primary_key
+      - name: valuation_date
+        data_type: date
+        description: "{{ doc('month_end_valuation') }}"
+      - name: closing_mrr_usd
+        data_type: decimal(38,6)
+        description: "MRR at this month end."
+      - name: closing_arr_usd
+        data_type: decimal(38,6)
+        description: "{{ doc('arr_usd') }}"
+      - name: invoiced_usd
+        data_type: decimal(38,6)
+        description: "{{ doc('invoiced_usd') }}"
+      - name: collected_usd
+        data_type: decimal(38,6)
+        description: "{{ doc('collected_usd') }}"
+      - name: refunds_usd
+        data_type: decimal(38,6)
+        description: "{{ doc('refunds_usd') }}"
+      - name: net_cash_usd
+        data_type: decimal(38,6)
+        description: "Collected cash minus refunds (USD at spot)."
+      - name: refund_rate
+        data_type: decimal(38,6)
+        description: "Refunds / collected cash of the month."
+      - name: recognized_revenue_usd
+        data_type: decimal(38,6)
+        description: "{{ doc('recognized_revenue_usd') }}"
+
+  - name: mart_payment_health_monthly
+    description: "Payment attempts, failure rates and dunning recovery per month of attempt."
+    columns:
+      - name: month_start
+        data_type: date
+        description: "First day of the month."
+        constraints:
+          - type: not_null
+          - type: primary_key
+      - name: payment_attempts
+        data_type: bigint
+      - name: failed_attempts
+        data_type: bigint
+      - name: payment_failure_rate
+        data_type: decimal(38,6)
+        description: "{{ doc('payment_failure_rate') }}"
+      - name: first_attempt_invoices
+        data_type: bigint
+      - name: first_attempt_failed_invoices
+        data_type: bigint
+      - name: first_attempt_failure_rate
+        data_type: decimal(38,6)
+        description: "{{ doc('first_attempt_failure_rate') }}"
+      - name: dunning_recovered_invoices
+        data_type: bigint
+      - name: dunning_recovery_rate
+        data_type: decimal(38,6)
+        description: "{{ doc('dunning_recovery_rate') }}"
+      - name: collected_usd
+        data_type: decimal(38,6)
+        description: "{{ doc('collected_usd') }}"
+
+  - name: mart_account_health
+    description: "One row per current billing customer: MRR, usage, payment signals and a rule-based health_status. Row access policy SECURITY.CUSTOMER_REGION_RAP on region when enterprise policies are enabled."
+    columns:
+      - name: customer_id
+        data_type: varchar
+        description: "Billing customer id (natural key)."
+        constraints:
+          - type: not_null
+          - type: primary_key
+      - name: customer_key
+        data_type: varchar
+        description: "{{ doc('customer_key') }}"
+        constraints:
+          - type: not_null
+        data_tests:
+          - relationships:
+              arguments:
+                to: "ref('dim_customer')"
+                field: "customer_key"
+      - name: customer_name
+        data_type: varchar
+        description: "Synthetic customer name (PII class). Masked by SECURITY.PII_STRING_MASK when enterprise policies are enabled."
+      - name: segment
+        data_type: varchar
+        description: "CRM segment valid at the time; UNKNOWN without CRM data."
+      - name: region
+        data_type: varchar
+        description: "CRM region valid at the time; UNKNOWN without CRM data. Row access policy column on mart_account_health."
+      - name: country_code
+        data_type: varchar
+        description: "ISO-3166 alpha-2 (billing first, CRM as fallback)."
+      - name: customer_tier
+        data_type: varchar
+      - name: as_of_date
+        data_type: date
+      - name: customer_since_month
+        data_type: date
+      - name: current_mrr_usd
+        data_type: decimal(38,6)
+      - name: current_arr_usd
+        data_type: decimal(38,6)
+        description: "{{ doc('arr_usd') }}"
+      - name: active_subscriptions
+        data_type: bigint
+      - name: usage_events_30d
+        data_type: bigint
+      - name: active_days_30d
+        data_type: bigint
+      - name: peak_daily_active_users_30d
+        data_type: bigint
+      - name: failed_payments_90d
+        data_type: bigint
+      - name: open_invoice_amount_usd
+        data_type: decimal(38,6)
+      - name: is_in_dunning
+        data_type: boolean
+      - name: health_status
+        data_type: varchar
+        description: "inactive: no MRR; at_risk: in dunning or no usage in 30 days; watch: failed payment in 90 days or fewer than 4 active days in 30; otherwise healthy."
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["healthy", "watch", "at_risk", "inactive"]
+
+  - name: mart_dunning_queue
+    description: "Invoices currently in dunning (open, at least one failed attempt, retry scheduled). Snowflake dynamic table (target_lag 1 hour); table on DuckDB. No contract (not supported on dynamic tables)."
+    columns:
+      - name: invoice_id
+        description: "Billing invoice id."
+        data_tests:
+          - unique
+          - not_null
+      - name: customer_id
+        description: "Billing customer id (natural key)."
+      - name: subscription_id
+        description: "Billing subscription id (natural key)."
+      - name: currency
+        description: "ISO 4217 currency of the amounts in local currency."
+      - name: invoice_date
+        description: "Invoice date (set at finalization), UTC."
+      - name: due_date
+      - name: attempt_count
+      - name: next_payment_attempt
+      - name: last_failure_code
+      - name: last_failed_attempt_at
+      - name: amount_due_local
+      - name: amount_due_usd
+        description: "amount_remaining at the latest published spot rate (operational prioritisation, not reporting)."
+      - name: state_as_of
+        description: "occurred_at of the invoice event that set the current state."

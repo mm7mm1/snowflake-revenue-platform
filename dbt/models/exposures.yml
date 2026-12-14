@@ -1,0 +1,21 @@
+exposures:
+  - name: streamlit_revenue_app
+    label: Revenue platform demo app (Streamlit)
+    type: application
+    maturity: low
+    description: >
+      Read-only Streamlit app in app/streamlit_app.py (planned). Reads marts only: MRR bridge
+      and retention, revenue summary, payment health, account health and the dunning queue.
+      Locally it reads the DuckDB file; on Snowflake it runs as SRP_<ENV>_ANALYST on
+      SRP_<ENV>_ANALYTICS_WH, so region row access and PII masking apply when enabled.
+    depends_on:
+      - ref('mart_mrr_monthly')
+      - ref('mart_mrr_movements')
+      - ref('mart_customer_retention')
+      - ref('mart_revenue_summary_monthly')
+      - ref('mart_payment_health_monthly')
+      - ref('mart_account_health')
+      - ref('mart_dunning_queue')
+    owner:
+      name: Data Platform
+      email: data-platform@example.com
