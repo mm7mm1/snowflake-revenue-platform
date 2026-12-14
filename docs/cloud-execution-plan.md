@@ -12,7 +12,7 @@ simulation cannot prove.
 | Snowflake account | personal account on Google Cloud, Standard edition is enough; Enterprise only for the optional policies in `snowflake/security/` |
 | Region alignment | GCS bucket in the same GCP region as the Snowflake account, so loading does not incur cross-region egress |
 | Google Cloud project | personal project with billing; use a dedicated `gcloud` configuration (`gcloud config configurations create srp-personal`) so no other project is touched |
-| Key pairs | RSA keys for the Terraform and transform service users, generated locally and stored outside the repository |
+| Authentication | Terraform: a named administrator user with SSO or MFA holding `SRP_PROVISIONER` (no stored key). Transform service user: RSA key pair generated locally and stored outside the repository. CI: OIDC workload identity, no secret |
 | Tools | Terraform >= 1.9, Snowflake CLI >= 3.11, `uv` |
 
 ## Steps
