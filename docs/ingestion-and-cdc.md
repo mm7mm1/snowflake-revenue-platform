@@ -27,7 +27,8 @@ executed against a Snowflake account: the SQL is validated offline only (sqlfluf
 
 Ownership: procedures, tables and streams belong to `SRP_<ENV>_OWNER` and run with owner's
 rights. Tasks belong to `SRP_<ENV>_INGEST`, the only role with `EXECUTE TASK`; they call the
-procedures through `USAGE` granted to the database role `RAW_RW`. `RAW_RW` has no DML,
+routine procedures through `USAGE` that each migration grants to the database role `RAW_RW`.
+Replay and retraction have no grant: only `SRP_<ENV>_OWNER` can call them. `RAW_RW` has no DML,
 `TRUNCATE`, stage or file format privileges: every write happens inside the owner's rights
 procedures ([security-rbac.md](security-rbac.md)). All tasks run on `SRP_<ENV>_INGEST_WH`, so
 the resource monitor caps them.

@@ -316,7 +316,71 @@ SELECT
     TO_VARCHAR(COUNT(*)) AS actual_value,
     COUNT(*) = 0 AS passed
 FROM OPS.TMP_INFRA_FUTURE_GRANTS
-WHERE GRANTEE = 'RAW_RW' AND PRIVILEGE IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE');
+WHERE GRANTEE = 'RAW_RW' AND PRIVILEGE IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE')
+UNION ALL
+-- Owner's rights procedures are granted one by one in the migrations, never by schema.
+SELECT
+    'no_future_procedure_grants' AS check_name,
+    'OPS' AS object_name,
+    '0' AS expected_value,
+    TO_VARCHAR(COUNT(*)) AS actual_value,
+    COUNT(*) = 0 AS passed
+FROM OPS.TMP_INFRA_FUTURE_GRANTS
+WHERE GRANT_ON IN ('PROCEDURE', 'FUNCTION');
+
+-- 6a. Who may call each owner's rights procedure. Everybody but the owner needs an explicit
+--     USAGE grant; operator procedures (replay, retraction) have none.
+EXECUTE IMMEDIATE $$
+DECLARE
+    procedure_cursor CURSOR FOR
+        SELECT
+            COLUMN1 AS signature,
+            COLUMN2 AS expected_grantees
+        FROM VALUES
+            ('SP_LOAD_SOURCE(VARCHAR, DATE, DATE, BOOLEAN)', 'RAW_RW'),
+            ('SP_LOAD_REFERENCE_DAILY()', 'RAW_RW'),
+            ('SP_CDC_BILLING_EVENTS()', 'RAW_RW'),
+            ('SP_CDC_PRODUCT_USAGE_EVENTS()', 'RAW_RW'),
+            ('SP_RECORD_TASK_GRAPH_RUN(VARCHAR, VARCHAR, VARCHAR, VARCHAR)', 'RAW_RW'),
+            ('SP_RETRACT_EVENT(VARCHAR, VARCHAR, VARCHAR)', 'none'),
+            ('SP_REPLAY_QUARANTINE(VARCHAR, BOOLEAN)', 'none');
+    signature VARCHAR;
+    expected_grantees VARCHAR;
+    actual_grantees VARCHAR;
+BEGIN
+    FOR p IN procedure_cursor DO
+        signature := p.signature;
+        expected_grantees := p.expected_grantees;
+        EXECUTE IMMEDIATE 'SHOW GRANTS ON PROCEDURE SRP_<% env %>.OPS.' || signature;
+        SELECT COALESCE(NULLIF(LISTAGG(DISTINCT SPLIT_PART("grantee_name", '.', -1), ','), ''), 'none')
+        INTO :actual_grantees
+        FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))
+        WHERE "privilege" <> 'OWNERSHIP';
+        INSERT INTO OPS.TMP_INFRA_CHECKS
+        SELECT 'procedure_grantees', :signature, :expected_grantees, :actual_grantees,
+            :expected_grantees = :actual_grantees;
+    END FOR;
+    RETURN 'procedure grants checked';
+END;
+$$;
+
+INSERT INTO OPS.TMP_INFRA_CHECKS
+WITH reviewed AS (
+    SELECT COLUMN1 AS procedure_name
+    FROM VALUES
+        ('SP_LOAD_SOURCE'), ('SP_LOAD_REFERENCE_DAILY'), ('SP_CDC_BILLING_EVENTS'), ('SP_CDC_PRODUCT_USAGE_EVENTS'),
+        ('SP_RECORD_TASK_GRAPH_RUN'), ('SP_RETRACT_EVENT'), ('SP_REPLAY_QUARANTINE')
+)
+
+SELECT
+    'no_unreviewed_procedures' AS check_name,
+    'OPS' AS object_name,
+    'none' AS expected_value,
+    COALESCE(NULLIF(LISTAGG(DISTINCT p.PROCEDURE_NAME, ','), ''), 'none') AS actual_value,
+    COUNT(*) = 0 AS passed
+FROM INFORMATION_SCHEMA.PROCEDURES AS p
+LEFT JOIN reviewed AS r ON p.PROCEDURE_NAME = r.procedure_name
+WHERE p.PROCEDURE_SCHEMA = 'OPS' AND r.procedure_name IS NULL;
 
 -- 7. EXECUTE TASK only on the ingestion role; tasks owned by it and on the ingest warehouse.
 EXECUTE IMMEDIATE $$

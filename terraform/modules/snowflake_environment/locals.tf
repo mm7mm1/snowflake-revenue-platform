@@ -51,7 +51,7 @@ locals {
 
   # Spec 3.5 access roles (database roles inside the environment database).
   database_roles = {
-    RAW_RW       = "Ingestion runtime: read RAW, CLEAN, QUARANTINE, OPS; own and run tasks; call the load and CDC procedures. No direct writes."
+    RAW_RW       = "Ingestion runtime: read RAW, CLEAN, QUARANTINE, OPS; own and run tasks; call the load and CDC procedures granted one by one in the migrations. No direct writes."
     RAW_R        = "Read on RAW, CLEAN, QUARANTINE, OPS."
     ANALYTICS_RW = "Build dbt models in STAGING, INTERMEDIATE, CORE, MARTS, MONITORING."
     ANALYTICS_R  = "Read STAGING, INTERMEDIATE, CORE, MARTS, MONITORING."
@@ -111,17 +111,21 @@ locals {
   # database-level ones because they take precedence and keep each grant scoped.
   dml = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"]
   object_grant_specs = [
-    # The tasks call owner's rights procedures (V008-V012), which read the stage and write
+    # The tasks call owner's rights procedures (V008-V011), which read the stage and write
     # RAW, CLEAN, QUARANTINE and OPS as SRP_<ENV>_OWNER. The ingestion role itself therefore
     # gets no INSERT/UPDATE/DELETE/TRUNCATE and no stage or file format access, so a leaked
     # INGEST session cannot rewrite or empty the ingestion layer.
+    #
+    # PROCEDURES must never be listed here. USAGE on an owner's rights procedure is the right
+    # to act as SRP_<ENV>_OWNER, and an ALL/FUTURE grant would hand every new procedure,
+    # including operator ones such as SP_RETRACT_EVENT, to the ingestion role. Each migration
+    # grants USAGE on the procedure it creates (ADR 0005).
     { role = "RAW_RW", schemas = local.ingest_schemas, type = "TABLES", privileges = ["SELECT"] },
     { role = "RAW_RW", schemas = local.ingest_schemas, type = "VIEWS", privileges = ["SELECT"] },
     # Kept on the assumption that the task owner needs it to evaluate SYSTEM$STREAM_HAS_DATA in
     # the triggered usage task (the required privilege is not documented). SELECT cannot
     # advance a stream offset; that needs DML, which this role does not have.
     { role = "RAW_RW", schemas = ["OPS"], type = "STREAMS", privileges = ["SELECT"] },
-    { role = "RAW_RW", schemas = ["OPS"], type = "PROCEDURES", privileges = ["USAGE"] },
     { role = "RAW_RW", schemas = ["OPS"], type = "TASKS", privileges = ["MONITOR", "OPERATE"] },
     { role = "RAW_RW", schemas = ["RAW"], type = "PIPES", privileges = ["MONITOR", "OPERATE"] },
 
