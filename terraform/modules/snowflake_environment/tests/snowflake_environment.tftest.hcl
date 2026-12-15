@@ -231,14 +231,55 @@ run "ingest_role_cannot_write_the_ingestion_layer" {
     # Guards the filters above against matching nothing.
     condition = (
       length([for g in snowflake_grant_privileges_to_database_role.schema : g if g.database_role_name == "\"SRP_TEST\".\"RAW_RW\""]) == 4 &&
-      length([for g in snowflake_grant_privileges_to_database_role.existing_objects : g if g.database_role_name == "\"SRP_TEST\".\"RAW_RW\""]) == 12
+      length([for g in snowflake_grant_privileges_to_database_role.existing_objects : g if g.database_role_name == "\"SRP_TEST\".\"RAW_RW\""]) == 11
     )
-    error_message = "Expected 4 RAW_RW schema grants and 12 RAW_RW object grants (tables and views in 4 schemas, streams, procedures, tasks, pipes)."
+    error_message = "Expected 4 RAW_RW schema grants and 11 RAW_RW object grants (tables and views in 4 schemas, streams, tasks, pipes)."
   }
 
   assert {
     condition     = length([for k, g in snowflake_grant_privileges_to_database_role.future_objects : k if g.database_role_name == "\"SRP_TEST\".\"RAW_RW\"" && contains(["STAGES", "FILE FORMATS"], g.on_schema_object[0].future[0].object_type_plural)]) == 0
     error_message = "RAW_RW needs no stage or file format access; the procedures read the stage as OWNER."
+  }
+}
+
+# USAGE on an owner's rights procedure lets the caller act as OWNER, so procedures are granted
+# one by one in snowflake/migrations, never by schema (external review, finding 2).
+run "no_role_gets_procedures_by_schema" {
+  command = plan
+
+  variables {
+    # The widest inheritance: engineers hold INGEST as well.
+    engineer_can_operate_ingestion = true
+  }
+
+  assert {
+    condition = alltrue([
+      for k, g in snowflake_grant_privileges_to_database_role.future_objects :
+      !contains(["PROCEDURES", "FUNCTIONS"], g.on_schema_object[0].future[0].object_type_plural)
+    ])
+    error_message = "A future grant on procedures would give operator procedures (retraction, replay) to a runtime role."
+  }
+
+  assert {
+    condition = alltrue([
+      for k, g in snowflake_grant_privileges_to_database_role.existing_objects :
+      !contains(["PROCEDURES", "FUNCTIONS"], g.on_schema_object[0].all[0].object_type_plural)
+    ])
+    error_message = "An ON ALL grant on procedures would give operator procedures (retraction, replay) to a runtime role."
+  }
+
+  assert {
+    condition = alltrue([
+      for k, g in snowflake_grant_privileges_to_database_role.schema :
+      !contains(g.privileges, "CREATE PROCEDURE") && !contains(g.privileges, "OWNERSHIP") && g.all_privileges != true
+    ])
+    error_message = "Only SRP_<ENV>_OWNER creates procedures."
+  }
+
+  assert {
+    # Guards the filters above against matching nothing.
+    condition     = length(snowflake_grant_privileges_to_database_role.future_objects) > 0 && length(snowflake_grant_privileges_to_database_role.existing_objects) > 0
+    error_message = "No object grants were planned, so the assertions above prove nothing."
   }
 }
 

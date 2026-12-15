@@ -36,6 +36,23 @@ Every file is re-runnable, and the whole ordered set runs on every deployment:
   roots first because a running root cannot be replaced;
 - grants are repeated, which is harmless.
 
+### Upgrading an environment with schema-wide procedure grants
+
+Environments created before 2026-12-15 have `USAGE` on all and future OPS procedures granted to
+`RAW_RW` by Terraform. Order matters, because removing the `ON ALL` grant also removes the
+explicit `USAGE` grants of the migrations:
+
+1. `suspend_tasks.sql` (the tasks cannot call their procedures between steps 2 and 3);
+2. `terraform apply`: the plan destroys exactly two grants, `future_objects` and
+   `existing_objects` for `RAW_RW|OPS|PROCEDURES`;
+3. `scripts/deploy_snowflake_sql.sh <ENV> ...`: grants the five routine procedures again and
+   revokes `SP_REPLAY_QUARANTINE` and `SP_RETRACT_EVENT`;
+4. `infrastructure_validation.sql` (`procedure_grantees`, `no_future_procedure_grants`) and
+   `permission_tests.sql`, then `resume_tasks.sql`.
+
+A new environment needs nothing special: Terraform first, then the migrations, as always.
+In the reverse order nothing is exposed, but the tasks fail until the migrations run again.
+
 Never edit a released `CREATE TABLE`: an existing table would silently keep the old definition.
 
 ## After the deploy
@@ -43,16 +60,20 @@ Never edit a released `CREATE TABLE`: an existing table would silently keep the 
 1. `snow sql -f snowflake/tests/infrastructure_validation.sql -D env=<ENV>` as
    `SRP_<ENV>_OWNER`: warehouses, resource monitor assignment, quota and triggers (visible
    through the `MONITOR` grant from Terraform; not visible or not assigned = FAIL), managed
-   access, future grants (including no write grants for `RAW_RW`), task ownership. Only the
+   access, future grants (including no write grants for `RAW_RW` and none on procedures), who may
+   call each procedure, task ownership. Only the
    service user check is skipped, because `OWNER` cannot list user grants.
 2. `snow sql -f snowflake/tests/permission_tests.sql -D env=<ENV>`: positive and negative
    tests per role; needs a user with `SRP_<ENV>_OWNER`.
-3. Resume the schedules only when the environment should run:
+3. `snow sql -f snowflake/tests/atomic_publication_test.sql -D env=<ENV>` as
+   `SRP_<ENV>_TRANSFORMER`, before the first dbt build: the block that publishes the daily
+   facts commits or rolls back as a whole.
+4. Resume the schedules only when the environment should run:
    `snow sql -f snowflake/operations/resume_tasks.sql -D env=<ENV>` (cost:
    [cost-management.md](cost-management.md)). Stop with `suspend_tasks.sql`.
 
 CI (`.github/workflows/deploy-snowflake.yml`) runs `bash scripts/deploy_snowflake_sql.sh TEST`
-followed by steps 1 and 2; it must provide `SRP_GCS_BUCKET`.
+followed by steps 1 to 3; it must provide `SRP_GCS_BUCKET`.
 
 dbt run variables. DEV and TEST use the defaults: `as_of_date` is derived from the latest
 committed billing data (macro `get_as_of_date` in `dbt/macros/run_context.sql`) and
@@ -67,7 +88,7 @@ refresh cost is in [cost-management.md](cost-management.md).
 it as `SNOWFLAKE_TOKEN` for the rest of the job, and reuses an existing `SNOWFLAKE_TOKEN`
 instead of refreshing it. GitHub does not document the token lifetime, and Snowflake checks the
 token whenever a connection is opened, while the job opens connections for 45 minutes (one per
-migration in the deploy script, then validation, dbt and permission tests). Therefore:
+migration in the deploy script, then validation, dbt and the account tests). Therefore:
 
 - `scripts/oidc_token.sh` mints a fresh token from `ACTIONS_ID_TOKEN_REQUEST_URL` with the
   audience the action configured (`SNOWFLAKE_AUDIENCE`), masks it and exports it; outside

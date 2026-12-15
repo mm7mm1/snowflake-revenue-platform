@@ -66,7 +66,7 @@ Interface between the two:
 |---|---|
 | `landing_url`, `storage_integration_name`, USAGE on it for `SRP_<ENV>_OWNER` | `CREATE STAGE RAW.LANDING_STAGE` (run as `SRP_<ENV>_OWNER`) |
 | `pubsub_subscription_name` | `GCP_PUBSUB_SUBSCRIPTION_NAME` of `SRP_<ENV>_GCS_NOTIFY_INT` |
-| future grants on every read schema | access to tables, views, streams, procedures, tasks created later |
+| future grants on every read schema | access to tables, views, streams, tasks created later; procedures are granted one by one by the migration that creates them |
 | `EXECUTE TASK` and INGEST_WH USAGE for `SRP_<ENV>_INGEST` | tasks owned by the ingest role |
 
 ## Authentication
@@ -152,12 +152,12 @@ terraform -chdir=terraform/envs/dev test && terraform -chdir=terraform/envs/test
 ```
 
 Results on 2026-12-15 with Terraform 1.9.8: fmt clean; both roots valid;
-`snowflake_environment` 17 passed, `gcs_landing` 4 passed, `envs/dev` 4 passed, `envs/test`
+`snowflake_environment` 18 passed, `gcs_landing` 4 passed, `envs/dev` 4 passed, `envs/test`
 4 passed. The tests use `mock_provider` blocks and `command = plan`, so they check
 configuration-derived values: warehouse auto-suspend (<= 60 s, never 0), auto-resume,
 timeouts, assignment of every warehouse to the monitor and its triggers, `MONITOR` on the
 monitor for `OWNER`, managed access on every schema, ownership transfers, analyst isolation from
-RAW and intermediate layers, no DML/`TRUNCATE`/stage access for `RAW_RW`, future
+RAW and intermediate layers, no DML/`TRUNCATE`/stage access for `RAW_RW`, no schema-wide grants on procedures, future
 plus `ON ALL` grants for every read schema, `EXECUTE TASK` scope, service users without a
 password attribute, OIDC settings of the CI user and rejection of non-environment subjects,
 interactive-only provisioner authentication, bucket hardening and the notification prefix.

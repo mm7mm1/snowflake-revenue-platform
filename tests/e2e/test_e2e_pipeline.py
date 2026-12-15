@@ -154,6 +154,12 @@ CHANGE_SOURCES = {
             "_ingested_at",
             "crm_watermark",
         ),
+        "billing_retractions": (
+            "(SELECT * FROM ops.event_retractions WHERE source = 'billing_events')",
+            "occurred_at",
+            "retracted_at",
+            "billing_retraction_watermark",
+        ),
         "retractions": (
             "(SELECT * FROM ops.event_retractions WHERE source = 'product_usage_events')",
             "occurred_at",
@@ -166,6 +172,46 @@ CHANGE_SOURCES = {
 
 def _utc(column: str) -> str:
     return f"CAST(timezone('UTC', CAST({column} AS TIMESTAMPTZ)) AS TIMESTAMP)"
+
+
+StoredKeys = list[tuple[date, str, str]]
+
+
+def stored_keys(db_path: Path, model: str) -> StoredKeys:
+    """(day, customer, customer_key) of a daily fact before the next incremental run."""
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        return conn.execute(
+            f"SELECT DISTINCT date_day, customer_id, customer_key FROM core.{model}"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def stale_key_day(db_path: Path, keys: StoredKeys) -> date | None:
+    """Earliest of `keys` that the current dim_customer no longer assigns (spec 4.1)."""
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        rows = conn.execute(
+            "SELECT customer_id, customer_key, valid_from, valid_to FROM core.dim_customer "
+            "WHERE NOT is_unknown_member"
+        ).fetchall()
+    finally:
+        conn.close()
+    versions: dict[str, list[tuple[str, datetime, datetime | None]]] = {}
+    for customer_id, key, valid_from, valid_to in rows:
+        versions.setdefault(customer_id, []).append((key, valid_from, valid_to))
+    stale = []
+    for day, customer_id, key in keys:
+        day_end = datetime.combine(day + timedelta(days=1), datetime.min.time())
+        current = [
+            k
+            for k, valid_from, valid_to in versions.get(customer_id, [])
+            if valid_from < day_end and (valid_to is None or valid_to >= day_end)
+        ]
+        if [key] != (current or ["-1"]):
+            stale.append(day)
+    return min(stale, default=None)
 
 
 def stored_state(db_path: Path, model: str) -> dict[str, object] | None:
@@ -222,6 +268,7 @@ def build_and_check_reprocess_from(db_path: Path, **kwargs) -> dict[str, dict[st
     Returns the change candidates per fact; a fact built from empty logs nothing.
     """
     states = {model: stored_state(db_path, model) for model in (SNAPSHOT, USAGE)}
+    keys = {model: stored_keys(db_path, model) for model, state in states.items() if state}
     logged = build(db_path, **kwargs)
     result: dict[str, dict[str, date]] = {}
     for model, state in states.items():
@@ -230,6 +277,9 @@ def build_and_check_reprocess_from(db_path: Path, **kwargs) -> dict[str, dict[st
             continue
         as_of_var = kwargs.get("dbt_vars", {}).get("as_of_date")
         candidates = change_candidates(db_path, model, state)
+        stale_day = stale_key_day(db_path, keys[model])
+        if stale_day is not None:
+            candidates["stale_customer_key"] = stale_day
         if as_of_var:
             candidates["lookback"] = date.fromisoformat(as_of_var) - timedelta(days=LOOKBACK_DAYS)
         assert logged.get(model) == min(candidates.values()), (model, logged, candidates)
@@ -498,7 +548,9 @@ def test_late_subscription_changes_and_corrections(tiny, full_build, tmp_path) -
 
 def test_failed_transformation_keeps_downstream_marts(full_build, tmp_path) -> None:
     """Scenario 5: one intermediate model fails on demand; downstream marts keep content."""
-    if not any("simulate_failure_model" in p.read_text() for p in DBT_DIR.rglob("*.sql")):
+    if not any(
+        "simulate_failure_model" in p.read_text() for p in (DBT_DIR / "macros").rglob("*.sql")
+    ):
         pytest.skip(
             "dbt project has no `simulate_failure_model` var guard; the test needs a model "
             "that raises when var('simulate_failure_model') names it"
@@ -761,7 +813,9 @@ def test_retraction_reprocesses_and_matches_full_refresh(requires_dbt, tmp_path)
 
     candidates = build_and_check_reprocess_from(db, dbt_vars=GOLDEN_AS_OF)
     assert min(candidates[SNAPSHOT].values()) == occurred_at.date()
-    assert min(candidates[USAGE].values()) == date(2024, 8, 20)
+    assert candidates[USAGE]["retractions"] == date(2024, 8, 20)
+    # Every billing retraction is a change source of the usage fact too (customer_key).
+    assert candidates[USAGE]["billing_retractions"] == occurred_at.date()
     assert query(db, usage_row) == [(0,)]
     reference = full_refresh_copy(db, tmp_path / "reference.duckdb", dbt_vars=GOLDEN_AS_OF)
     assert_same_marts(db, reference)

@@ -756,4 +756,7 @@ models:
         description: "{{ doc('crm_watermark') }}"
       - name: retraction_watermark
         data_type: timestamp
-        description: "Maximum ops.event_retractions retracted_at visible to the run (operator retractions remove CLEAN rows)."
+        description: "Maximum ops.event_retractions retracted_at of usage events visible to the run (operator retractions remove CLEAN rows)."
+      - name: billing_retraction_watermark
+        data_type: timestamp
+        description: "Maximum ops.event_retractions retracted_at of billing events visible to the run (a retracted customer event moves customer_key). Null for rows written before the column existed."

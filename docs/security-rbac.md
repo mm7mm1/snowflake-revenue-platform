@@ -54,11 +54,12 @@ unmasked PII by default.
 ## RBAC matrix
 
 Object privileges are granted per schema both `ON ALL` (existing objects) and `ON FUTURE`
-(objects created later).
+(objects created later). Procedures are the exception: see
+[Procedure privileges](#procedure-privileges).
 
 | Database role | Schemas | Schema privileges | Object privileges |
 |---|---|---|---|
-| `RAW_RW` | RAW, CLEAN, QUARANTINE, OPS | USAGE; CREATE TASK in OPS only | tables, views: SELECT; OPS streams: SELECT; OPS procedures: USAGE; OPS tasks, RAW pipes: MONITOR, OPERATE. No INSERT, UPDATE, DELETE, TRUNCATE, stage or file format privileges |
+| `RAW_RW` | RAW, CLEAN, QUARANTINE, OPS | USAGE; CREATE TASK in OPS only | tables, views: SELECT; OPS streams: SELECT; five routine OPS procedures: USAGE (granted by the migrations); OPS tasks, RAW pipes: MONITOR, OPERATE. No INSERT, UPDATE, DELETE, TRUNCATE, stage or file format privileges |
 | `RAW_R` | RAW, CLEAN, QUARANTINE, OPS | USAGE | tables, views: SELECT; tasks, pipes: MONITOR |
 | `ANALYTICS_RW` | STAGING, INTERMEDIATE, CORE, MARTS, MONITORING | USAGE; CREATE TABLE, VIEW, DYNAMIC TABLE | tables: SELECT + DML; views: SELECT; dynamic tables: SELECT, MONITOR, OPERATE |
 | `ANALYTICS_R` | STAGING, INTERMEDIATE, CORE, MARTS, MONITORING | USAGE | tables, views, dynamic tables: SELECT |
@@ -76,23 +77,50 @@ Effective access per functional role (R = read, RW = read/write/create, - = none
 | `OWNER` | owner | owner | owner | owner | owner of all three | - |
 | `INGEST` | R + run tasks and load/CDC procedures (writes only through owner's rights procedures) | - | - | - | INGEST_WH: USAGE | EXECUTE TASK |
 | `TRANSFORMER` | R | RW | RW | - | TRANSFORM_WH: USAGE | - |
-| `ENGINEER` | R (dev: also run tasks and procedures via INGEST) | R | R | - | ANALYTICS_WH: USAGE, MONITOR; others: MONITOR | - |
+| `ENGINEER` | R (dev: also run tasks and routine procedures via INGEST) | R | R | - | ANALYTICS_WH: USAGE, MONITOR; others: MONITOR | - |
 | `ANALYST` | - | - | R | - | ANALYTICS_WH: USAGE | - |
 | `PII_READER` | - | - | - | - | - | - (referenced by masking policies) |
 | `SRP_SECURITY_ADMIN` (optional) | - | - | - | USAGE, CREATE TABLE (+ policies on Enterprise) | - | APPLY MASKING / ROW ACCESS POLICY (Enterprise, optional bootstrap block) |
 
 Engineers in dev inherit `INGEST` (`engineer_can_operate_ingestion = true`) so they can run
-tasks and call the load, CDC and replay procedures; in test they are read-only. Direct repairs
-of RAW, CLEAN or QUARANTINE (truncate and reprocess, manual fixes) need `SRP_<ENV>_OWNER`, so
-they are deliberate and visible in the query history as that role.
+tasks and call the load and CDC procedures; in test they are read-only. Replay, retraction and
+direct repairs of RAW, CLEAN or QUARANTINE (truncate and reprocess, manual fixes) need
+`SRP_<ENV>_OWNER`, so they are deliberate and visible in the query history as that role.
 
 `INGEST` writes nothing directly: the tasks it owns call owner's rights procedures, which run
 as `SRP_<ENV>_OWNER`. A leaked `INGEST` session can trigger loads and CDC (idempotent) but cannot
-insert, delete or truncate in the ingestion layer, read the stage, or consume a stream
-(consumption needs DML). `SELECT` on the OPS streams is kept on the assumption that the task
+insert, delete or truncate in the ingestion layer, read the stage, retract or replay events, or
+consume a stream (consumption needs DML). `SELECT` on the OPS streams is kept on the assumption that the task
 owner needs it for `SYSTEM$STREAM_HAS_DATA` in the triggered usage task; Snowflake does not
 document the privilege. Terraform tests and `snowflake/tests/permission_tests.sql`
 (`ingest_inserts_raw`, `ingest_deletes_clean`, ... expected `DENIED`) assert this.
+
+### Procedure privileges
+
+Every OPS procedure runs `EXECUTE AS OWNER`, so `USAGE` on it is the right to act as
+`SRP_<ENV>_OWNER` within its body. `USAGE` is therefore granted per procedure, in the migration
+that creates it, and never `ON ALL` or `ON FUTURE`.
+
+| Procedure | Purpose | Callable by |
+|---|---|---|
+| `SP_LOAD_SOURCE`, `SP_LOAD_REFERENCE_DAILY` | routine load, backfill | `INGEST` (dev: `ENGINEER`), `OWNER` |
+| `SP_CDC_BILLING_EVENTS`, `SP_CDC_PRODUCT_USAGE_EVENTS` | routine CDC | `INGEST` (dev: `ENGINEER`), `OWNER` |
+| `SP_RECORD_TASK_GRAPH_RUN` | task graph finalizer | `INGEST` (dev: `ENGINEER`), `OWNER` |
+| `SP_REPLAY_QUARANTINE` | operator: resubmit corrected lines | `OWNER` |
+| `SP_RETRACT_EVENT` | operator: remove an accepted event | `OWNER` |
+
+Until 2026-12-15 Terraform granted `USAGE` on all existing and future OPS procedures to
+`RAW_RW`. By inheritance `INGEST` (and `ENGINEER` in dev) could call `SP_RETRACT_EVENT` and
+delete accepted events from CLEAN, which contradicted the model above (external review). The
+Terraform grants are removed, V012 and V015 revoke what they left behind, and the order for an
+existing environment is in
+[snowflake-deployment.md](snowflake-deployment.md#upgrading-an-environment-with-schema-wide-procedure-grants).
+
+Checks: the Terraform test `no_role_gets_procedures_by_schema`;
+`tests/unit/snowflake/test_procedure_grants.py`, which fails for any new procedure that is not
+classified as routine or operator; `procedure_grantees` in
+`snowflake/tests/infrastructure_validation.sql`; and allowed and denied calls per role in
+`snowflake/tests/permission_tests.sql`. Only the first two have been run.
 
 Policy grants: `SECURITY` is a managed access schema owned by `SRP_<ENV>_OWNER`, so only that
 role (or a `MANAGE GRANTS` role) can grant privileges on the policies in it, even though
@@ -225,7 +253,7 @@ multi-cluster warehouses. Consequently:
 Offline only: `terraform validate` and `terraform test` with mocked providers assert managed
 access on every schema, analyst isolation from RAW and intermediate layers, the database role
 mapping, ownership transfers, the `EXECUTE TASK` scope, that `RAW_RW` has no DML or
-`TRUNCATE`, the OIDC subject format, interactive provisioner authentication, and that service
+`TRUNCATE`, that no role gets procedures by schema, the OIDC subject format, interactive provisioner authentication, and that service
 users are `TYPE = SERVICE` key-pair or OIDC users. Whether Snowflake accepts every grant (for example
 inherited schema ownership combined with `MANAGE GRANTS`) is unverified until applied to a
 real account.

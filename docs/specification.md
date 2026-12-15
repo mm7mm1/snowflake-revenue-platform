@@ -414,7 +414,7 @@ Access roles are **database roles** inside each environment database:
 
 | Database role | Privileges |
 |---------------|-----------|
-| `RAW_RW` | RAW, CLEAN, QUARANTINE, OPS: usage, select; select on OPS streams; usage on OPS procedures; monitor/operate OPS tasks and RAW pipes; create task in OPS. No DML or truncate: writes happen only inside the owner's rights load, CDC, replay and retraction procedures |
+| `RAW_RW` | RAW, CLEAN, QUARANTINE, OPS: usage, select; select on OPS streams; usage on the five routine load, CDC and finalizer procedures, granted one by one in the migrations, never on the operator procedures `SP_REPLAY_QUARANTINE` and `SP_RETRACT_EVENT`; monitor/operate OPS tasks and RAW pipes; create task in OPS. No DML or truncate: writes happen only inside owner's rights procedures |
 | `RAW_R` | RAW, CLEAN, QUARANTINE, OPS: usage, select; monitor tasks and pipes |
 | `ANALYTICS_RW` | STAGING, INTERMEDIATE, CORE, MARTS, MONITORING: usage, create table/view/dynamic table, select, DML; insert on `OPS.DBT_RUN_RESULTS` |
 | `ANALYTICS_R` | STAGING, INTERMEDIATE, CORE, MARTS, MONITORING: usage, select |
@@ -514,14 +514,16 @@ Models (`stg_` = view, `int_` = view or table, `dim_`/`fct_` = table or incremen
 is reproducible from RAW. Facts carry both natural keys and point-in-time surrogate keys.
 
 ### 4.1 Incremental strategy for the daily snapshot
-`fct_daily_subscription_snapshot` is range-replaced: a pre-hook deletes every stored day
-`>= reprocess_from` and the model inserts all days after the last remaining day, so a day
-whose rows all disappeared is removed as in a full refresh (`delete+insert` on the keys of
-the new rows would keep it). Each run recomputes **all subscriptions** for every day
+`fct_daily_subscription_snapshot` is range-replaced (custom strategy `range_replace`): the
+recomputed days are built into a temporary table, then one transaction deletes every stored
+day `>= reprocess_from` and inserts them, so a day whose rows all disappeared is removed as in
+a full refresh (`delete+insert` on the keys of the new rows would keep it) and a failed run
+leaves the previous rows in place. Each run recomputes **all subscriptions** for every day
 `>= reprocess_from` where
 `reprocess_from = min(` earliest `occurred_at` date of subscription events with
 `_cdc_processed_at` greater than the max `_cdc_processed_at` already reflected in the
-table`, the day after the last stored date_day, as_of_date - lookback_days)`; `lookback_days`
+table`, the earliest stored day whose `customer_key` differs from the current point-in-time
+lookup in `dim_customer`, the day after the last stored date_day, as_of_date - lookback_days)`; `lookback_days`
 defaults to 3. This makes late-arriving
 events and corrections of any age produce the same result as a full refresh. The model stores
 `source_watermark` (max `_cdc_processed_at` seen). This is safe because CLEAN is written by a
@@ -533,7 +535,9 @@ never compared with each other. Customer events (billing CDC clock) and
 `retraction_watermark`) are further change sources. Rows are re-read from
 `watermark_safety_minutes` before each stored watermark (default 60 on Snowflake, where a
 commit can become visible after a later timestamp was read; 0 locally).
-`fct_daily_account_usage` uses the same mechanism.
+`fct_daily_account_usage` uses the same mechanism; its customer keys also depend on billing
+events, so it tracks retractions of both CDC sources with separate watermarks
+(`retraction_watermark` for usage, `billing_retraction_watermark` for billing).
 
 `as_of_date` (dbt var, default: max `occurred_at` date of CLEAN billing rows committed before
 the dbt invocation started) bounds the snapshot and every fact so runs are deterministic;

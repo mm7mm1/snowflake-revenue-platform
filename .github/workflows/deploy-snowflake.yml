@@ -67,6 +67,11 @@ jobs:
         run: |
           source scripts/oidc_token.sh && srp_refresh_oidc_token
           snow sql -x -f snowflake/tests/infrastructure_validation.sql -D env=TEST
+      # Before dbt: the block that publishes the daily facts must commit or roll back as a whole.
+      - name: Atomic publication test
+        run: |
+          source scripts/oidc_token.sh && srp_refresh_oidc_token
+          snow sql -x -f snowflake/tests/atomic_publication_test.sql -D env=TEST
       - name: dbt source freshness
         run: |
           source scripts/oidc_token.sh && srp_refresh_oidc_token

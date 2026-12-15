@@ -21,6 +21,10 @@
     {%- for result in results -%}
         {%- set response = result.adapter_response or {} -%}
         {%- set rows_affected = response.get('rows_affected') -%}
+        {#- The range_replace block on Snowflake returns one status row, not a row count. -#}
+        {%- if target.type == 'snowflake' and result.node.config.incremental_strategy == 'range_replace' -%}
+            {%- set rows_affected = none -%}
+        {%- endif -%}
         {%- do rows.append(
             "("
             ~ sql_string_literal(invocation_id) ~ ", "

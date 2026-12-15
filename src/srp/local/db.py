@@ -230,8 +230,9 @@ def connect(db_path: Path | str, *, read_only: bool = False) -> duckdb.DuckDBPyC
 
 
 # Bump whenever DDL changes a table that already exists. CREATE TABLE IF NOT EXISTS keeps an
-# older table as it is, and dbt incremental models keep older columns, so a warehouse built by
-# an earlier version would fail later with confusing binder errors instead of at startup.
+# older table as it is, so a warehouse built by an earlier version would fail later with
+# confusing binder errors instead of at startup. New columns of the dbt incremental facts need
+# no bump: dbt appends them (docs/data-model.md, "Incremental models").
 LOCAL_SCHEMA_VERSION = 2
 
 

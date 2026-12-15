@@ -173,3 +173,10 @@ EXCEPTION
         RAISE;
 END;
 $$;
+
+-- Operator procedure: no grant on purpose. Replay is an operator decision, so only
+-- SRP_<% env %>_OWNER may call it, never the role that runs the scheduled tasks. The revoke
+-- removes USAGE that environments created before this rule received through Terraform's former
+-- ON ALL / ON FUTURE PROCEDURES grants; it succeeds when there is nothing to revoke.
+REVOKE USAGE ON PROCEDURE OPS.SP_REPLAY_QUARANTINE(VARCHAR, BOOLEAN)
+FROM DATABASE ROLE SRP_<% env %>.RAW_RW;

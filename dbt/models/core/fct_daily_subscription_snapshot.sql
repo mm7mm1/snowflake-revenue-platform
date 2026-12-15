@@ -1,16 +1,16 @@
 {{
     config(
         materialized='incremental',
-        incremental_strategy='append',
-        on_schema_change='fail',
-        pre_hook="{{ delete_reprocessed_days(snapshot_change_sources(), var('snapshot_lookback_days')) }}"
+        incremental_strategy='range_replace',
+        on_schema_change='append_new_columns'
     )
 }}
 {%- set as_of_date = get_as_of_date() -%}
 {#-
-  Range replacement (spec 4.1): the pre-hook computes reprocess_from from the change sources
-  and deletes every stored day >= it; this query rebuilds every day after the last surviving
-  day. Calling snapshot_change_sources() here records its refs as dependencies at parse time.
+  Range replacement (spec 4.1, macro range_replace.sql): reprocess_from is derived from the
+  change sources, this query rebuilds every day >= it, and the strategy swaps those days in
+  one transaction. Calling snapshot_change_sources() here records its refs as dependencies
+  at parse time.
 -#}
 {%- set change_sources = snapshot_change_sources() -%}
 
@@ -49,7 +49,7 @@ version_days as (
         and (versions.valid_to is null or calendar.date_day < cast(versions.valid_to as date))
         and calendar.date_day <= subscription_end.last_snapshot_day
         and calendar.date_day <= {{ date_literal(as_of_date) }}
-        {{ after_last_stored_day('calendar.date_day') }}
+        {{ range_replace_filter('calendar.date_day', change_sources, var('snapshot_lookback_days')) }}
 ),
 
 item_values as (

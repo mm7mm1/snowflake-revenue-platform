@@ -9,11 +9,14 @@
     date_expr       - earliest business date the row can affect (DATE expression)
     loaded_at_expr  - monotonic load/CDC timestamp of the row
     watermark_column- column of {{ this }} storing the max loaded_at_expr seen by the run
-                      that wrote the row
+                      that wrote the row. A column that {{ this }} does not have yet (the
+                      source was added after the table was built) counts as "nothing seen":
+                      every row of that source is a change, so the upgrade needs no
+                      --full-refresh (on_schema_change appends the column).
   reprocess_from = min(
       earliest date_expr of rows loaded after (stored watermark - watermark_safety_minutes), per source,
-      day after the last stored day (as_of_date may advance by more than the lookback; also
-          repairs a run whose insert failed after its delete),
+      earliest stored day whose customer_key is no longer the one dim_customer assigns to it,
+      day after the last stored day (as_of_date may advance by more than the lookback),
       as_of_date - lookback_days)
   Sources that share one clock may share one watermark column; sources written by
   different processes must not, because their commit order is unrelated.
@@ -34,10 +37,15 @@
         ) }}
     {%- endif -%}
 
-    {%- set candidates = [] -%}
+    {%- set stored_columns = adapter.get_columns_in_relation(this) | map(attribute='name') | map('lower') | list -%}
+    {%- set candidates = [stale_customer_key_day(date_column)] -%}
     {%- for change_source in change_sources -%}
-        {%- set stored_watermark = "(select coalesce(max(" ~ change_source.watermark_column
-            ~ "), cast('1900-01-01' as timestamp)) from " ~ this ~ ")" -%}
+        {%- if change_source.watermark_column | lower in stored_columns -%}
+            {%- set stored_watermark = "(select coalesce(max(" ~ change_source.watermark_column
+                ~ "), cast('1900-01-01' as timestamp)) from " ~ this ~ ")" -%}
+        {%- else -%}
+            {%- set stored_watermark = "cast('1900-01-01' as timestamp)" -%}
+        {%- endif -%}
         {%- do candidates.append(
             "select cast(min(" ~ change_source.date_expr ~ ") as date) as candidate_day from "
             ~ change_source.relation ~ " where " ~ change_source.get('filter', 'true')
@@ -65,6 +73,26 @@
 
 
 {#-
+  Earliest stored day whose customer_key differs from today's point-in-time lookup in
+  dim_customer. Watermarks date a change by its own event, but an SCD2 version can start
+  earlier than the row that created it: when CRM links an account to a customer late, every
+  older version of that account becomes history of the customer. Comparing the stored keys
+  with the rebuilt dimension finds such days whatever caused them. The calling models read
+  dim_customer themselves, which orders them after it.
+-#}
+{% macro stale_customer_key_day(date_column='date_day') -%}
+    select cast(min(stored.{{ date_column }}) as date) as candidate_day
+    from {{ this }} as stored
+    left join {{ ref('dim_customer') }} as customers
+        on stored.customer_id = customers.customer_id
+        and not customers.is_unknown_member
+        and customers.valid_from < {{ day_end_exclusive('stored.' ~ date_column) }}
+        and (customers.valid_to is null or customers.valid_to >= {{ day_end_exclusive('stored.' ~ date_column) }})
+    where stored.customer_key <> coalesce(customers.customer_key, {{ unknown_member_key() }})
+{%- endmacro %}
+
+
+{#-
   Rows are re-examined from a safety margin before the stored watermark. On Snowflake a CDC
   commit can become visible after a later _cdc_processed_at was already read (the value is
   assigned inside the transaction, and the dbt run reads sources at different moments), so
@@ -79,32 +107,4 @@
         {{ return(configured | int) }}
     {%- endif -%}
     {{ return(60 if target.type == 'snowflake' else 0) }}
-{%- endmacro %}
-
-
-{#-
-  Pre-hook of the range-replaced incremental models. Deletes every stored day >= reprocess_from;
-  the model then inserts all days after the last day that survived the delete. Deleting by
-  range (not by the keys of the new rows) is what makes a day that became empty disappear,
-  so the table always equals a full refresh. On DuckDB the hook and the insert share one
-  transaction. Where they do not (Snowflake autocommit), a failed insert leaves a shorter
-  table, and the next run's "day after the last stored day" candidate rebuilds the gap.
--#}
-{% macro delete_reprocessed_days(change_sources, lookback_days, date_column='date_day') -%}
-    {%- if not (execute and is_incremental()) -%}
-        {{ return('') }}
-    {%- endif -%}
-    {%- set reprocess_from = incremental_reprocess_from(change_sources, lookback_days, get_as_of_date(), date_column) -%}
-    {%- if reprocess_from is none -%}
-        {{ return('') }}
-    {%- endif -%}
-    {{ return('delete from ' ~ this ~ ' where ' ~ date_column ~ ' >= ' ~ date_literal(reprocess_from)) }}
-{%- endmacro %}
-
-
-{#- Filter of the range-replaced models: the days the pre-hook deleted (none on a full build). -#}
-{% macro after_last_stored_day(date_expr, date_column='date_day') -%}
-    {%- if is_incremental() -%}
-        and {{ date_expr }} > (select coalesce(max({{ date_column }}), cast('1900-01-01' as date)) from {{ this }})
-    {%- endif -%}
 {%- endmacro %}

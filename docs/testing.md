@@ -69,6 +69,15 @@ from must equal the earliest changed date:
   equal a full refresh and start at the cancellation date.
 - `test_retraction_reprocesses_and_matches_full_refresh` retracts one billing and one usage
   event and checks both facts.
+- `tests/e2e/test_customer_retraction.py` covers changes of customer history: a retracted
+  customer event (the case of the external review), a back-dated `customer.updated` and its
+  retraction, a CRM link that arrives months after the account, an unrelated invoice event
+  and its retraction (no usage row may change), and the upgrade of a fact that was built
+  before `billing_retraction_watermark` existed. Each compares with a full refresh.
+- `tests/e2e/test_atomic_publication.py` makes the insert fail after the delete and requires
+  every stored row to survive, then converge. It also renders the Snowflake block, checks
+  that it is one statement that parses, and that `snowflake/tests/atomic_publication_test.sql`
+  contains exactly that block. The Snowflake runtime behaviour is not covered locally.
 - Mutation check (run manually 2026-12-15): removing the subscription-events change source
   from `dbt/macros/change_sources.sql` made `test_late_subscription_changes_and_corrections`
   and `test_late_cancellation_empties_trailing_days` fail (logged date later than expected);
