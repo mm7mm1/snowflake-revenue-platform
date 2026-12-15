@@ -22,7 +22,7 @@ snowflake = [
 app = [
     "streamlit>=1.40,<2",
     "duckdb>=1.2,<3",
-    "pandas>=2.2,<3",
+    "pandas>=2.2,<4",
 ]
 
 [project.scripts]
