@@ -114,24 +114,60 @@ surrogate key so that current-state reporting can join on `customer_id` with
 ## Incremental models
 
 `fct_daily_subscription_snapshot` and `fct_daily_account_usage` are range-replaced
-(spec 4.1): a pre-hook computes `reprocess_from` (macro `incremental_reprocess_from`) and
-deletes **every** stored day `>= reprocess_from`; the model then inserts all days after the
-last surviving day up to `as_of_date`. A day whose rows all disappeared (late cancellation,
-retraction) is therefore deleted too, which `delete+insert` on new keys would not do.
-The delete (pre-hook) and the append are separate statements: if the append fails, the next
-run starts from the day after the last surviving day, so the table converges, but readers can
-briefly see the replaced days missing. Whether dbt-snowflake runs both in one transaction is
-not verified; consumers read the monthly marts, which are rebuilt afterwards.
+(spec 4.1) by the project's own incremental strategy `range_replace`
+(`dbt/macros/range_replace.sql`):
+
+1. while the model compiles, `incremental_reprocess_from` computes `reprocess_from` once and
+   writes it into the SQL as a literal;
+2. dbt builds all days `>= reprocess_from` into a temporary table; a failure here leaves the
+   fact untouched;
+3. one transaction deletes **every** stored day `>= reprocess_from` and inserts the new rows.
+
+A day whose rows all disappeared (late cancellation, retraction) is deleted too, which
+`delete+insert` on the keys of the new rows would not do. The delete boundary is read back
+from the compiled SQL, never recomputed, because CDC can commit between the two steps.
+
+Why one scripting block on Snowflake. dbt-snowflake connects with autocommit and creates the
+temporary relation between the pre-hooks and the insert; DDL commits an open transaction, so
+the former pre-hook delete was always committed on its own and a failed or slow insert left
+days missing. Sending `begin; delete; insert; commit;` as separate statements is not enough
+either: after a failed insert the transaction stays open in a session that dbt reuses, and
+the DDL of the next model would commit the delete. The block rolls back and re-raises.
+The behaviour is tested on DuckDB (`tests/e2e/test_atomic_publication.py`) and **not yet
+verified on Snowflake**; the procedure is in
+[cloud-execution-plan.md](cloud-execution-plan.md#verifying-atomic-publication).
+
 `reprocess_from` is the minimum of the earliest business date of rows loaded after the
-stored watermark of each change source, the day after the last stored day, and
+stored watermark of each change source, the earliest stored day whose `customer_key` is no
+longer the one `dim_customer` assigns, the day after the last stored day, and
 `as_of_date - lookback_days`. Change sources (macro `change_sources.sql`):
 
 | Fact | Change source | Watermark column |
 |------|---------------|------------------|
-| both | `OPS.EVENT_RETRACTIONS` (date = `occurred_at`, clock = `retracted_at`) | `retraction_watermark` |
+| snapshot | billing rows of `OPS.EVENT_RETRACTIONS` (date = `occurred_at`, clock = `retracted_at`) | `retraction_watermark` |
+| usage | usage rows and billing rows of `OPS.EVENT_RETRACTIONS`, one watermark per CDC source | `retraction_watermark`, `billing_retraction_watermark` |
 | snapshot | subscription and customer events (billing CDC clock) | `source_watermark` |
 | usage | usage events (usage CDC clock); customer events (billing CDC clock) | `source_watermark`, `billing_watermark` |
 | both | CRM accounts (load clock) | `crm_watermark` |
+
+Both facts store the point-in-time `customer_key`, so everything that rewrites customer
+history has to recompute them:
+
+- **Retracted customer events.** Until 2026-12-15 the usage fact watched only usage
+  retractions, so retracting a customer event left keys of a version that no longer existed
+  (found by an external review: incremental kept the old key, a full refresh produced `-1`).
+  `OPS.EVENT_RETRACTIONS` does not store the entity type, so any billing retraction widens the
+  range; for an unrelated invoice the recomputed rows are identical.
+- **Versions older than their cause.** When CRM links an account to a customer late, every
+  earlier version of the account becomes customer history, so keys change on days before the
+  date of the row that arrived. No watermark can express that; the key comparison above does
+  (one scan of three columns of the fact joined to `dim_customer`).
+
+A watermark column that the stored table does not have yet counts as "nothing seen", and
+`on_schema_change = 'append_new_columns'` adds it, so a fact built before
+`billing_retraction_watermark` existed corrects itself in its next incremental run without
+`--full-refresh`. Rows before the recomputed range keep null in the new column; the
+watermark is the maximum over the table, so that has no effect.
 
 Watermarks are kept per writing process because commit order across writers is not
 monotonic. Rows are re-read from `watermark_safety_minutes` before the stored watermark:

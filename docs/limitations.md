@@ -38,12 +38,21 @@
   fail. Financial identities are therefore tested on intermediate models before marts are
   built, and rollback uses Time Travel; a full write-audit-publish (build into a clone, then
   swap) is not implemented.
-- Daily incremental facts are range-replaced by a pre-hook delete followed by an append; the
-  two statements are not proven to be atomic on Snowflake, so readers of the daily facts can
-  briefly see replaced days missing (the next run converges if the append fails).
+- Daily incremental facts are published by one Snowflake Scripting block (delete and insert in
+  one transaction, rollback on error). Atomicity is tested on DuckDB only. Snowflake does not
+  document whether an anonymous block may contain `BEGIN TRANSACTION`; if it may not, the
+  incremental runs fail loudly before changing anything. Verify first with
+  `snowflake/tests/atomic_publication_test.sql`
+  ([procedure](cloud-execution-plan.md#verifying-atomic-publication)). The guarantee is per
+  table: a reader joining both daily facts during a run can see one new and one old.
+- `OPS.DBT_RUN_RESULTS.ROWS_AFFECTED` is null for incremental runs of the two daily facts on
+  Snowflake, because the block returns a status row instead of a row count.
 - The dbt incremental watermark on `CLEAN._CDC_PROCESSED_AT` relies on CLEAN having a single
   serialized writer (the CDC task). Ad-hoc writes to CLEAN outside the procedures break that
   assumption; replays and backfills therefore go through RAW and the stream.
+- A payment can be delivered before the `invoice.paid` event of its invoice. A `dbt build` in
+  between fails the test of `dq_cash_reconciliation_monthly` (`mismatched_invoices = 0`); the
+  next load resolves it. The test stays strict, because a persistent mismatch is a real error.
 - Streams that are not consumed within the retention plus `MAX_DATA_EXTENSION_TIME_IN_DAYS`
   (default 14 days) become stale and must be recreated (runbook provided).
 - Quarantined records need a manual fix before replay; there is no automatic correction.
@@ -68,6 +77,13 @@
   connection reuse.
 
 ## Security and cost
+- The RBAC model is checked offline (Terraform mock tests, static tests of the migrations).
+  Whether an account enforces it is unverified until `snowflake/tests/permission_tests.sql`
+  has run there.
+- `SRP_<ENV>_INGEST` may call `SP_LOAD_SOURCE` with `FORCE = TRUE` (the backfill script needs
+  it). A misuse reloads files into RAW and costs credits; CDC deduplicates the rows.
+- Replay and retraction need `SRP_<ENV>_OWNER`, which can do far more. A team with several
+  operators should add a dedicated operator role holding `USAGE` on these two procedures only.
 - Masking policies, row access policies and data classification require Enterprise edition;
   they are optional examples and are not applied by default.
 - Resource monitors cap warehouses only. Snowpipe (and any serverless feature) needs budgets
