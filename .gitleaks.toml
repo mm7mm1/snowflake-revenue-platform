@@ -1,0 +1,7 @@
+# Extends the default gitleaks rules; only local, git-ignored tool directories are excluded.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Local virtual environment and generated artifacts (never committed)"
+paths = ['''^\.venv/''', '''(^|/)\.terraform/''', '''^dbt/target/''', '''^dbt/logs/''']

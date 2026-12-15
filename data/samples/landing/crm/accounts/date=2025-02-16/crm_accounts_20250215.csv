@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at
+ACC-000006,Eastern Clinics 0006,cus_000006,MID_MARKET,Healthcare,US,NA,account.owner02@example.com,51-200,false,2025-02-15T18:55:03Z

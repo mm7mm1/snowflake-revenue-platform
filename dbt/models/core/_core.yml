@@ -1,0 +1,759 @@
+models:
+  - name: dim_date
+    description: "Calendar day dimension from var calendar_start_date to calendar_end_date."
+    columns:
+      - name: date_day
+        data_type: date
+        description: "UTC calendar day."
+        constraints:
+          - type: not_null
+          - type: primary_key
+      - name: month_start
+        data_type: date
+        description: "First day of the month."
+      - name: month_end_date
+        data_type: date
+      - name: is_month_end
+        data_type: boolean
+      - name: next_day_start_at
+        data_type: timestamp
+        description: "Midnight that ends the day (t_d in spec 5.1)."
+      - name: calendar_year
+        data_type: integer
+      - name: calendar_quarter
+        data_type: integer
+      - name: calendar_month
+        data_type: integer
+      - name: day_of_month
+        data_type: integer
+      - name: iso_day_of_week
+        data_type: integer
+      - name: is_weekend
+        data_type: boolean
+      - name: year_month
+        data_type: varchar
+
+  - name: dim_plan
+    description: "One row per price (plan x interval x currency x version)."
+    columns:
+      - name: price_id
+        data_type: varchar
+        description: "Immutable price id; a price change creates a new price_id."
+        constraints:
+          - type: not_null
+          - type: primary_key
+      - name: product_id
+        data_type: varchar
+      - name: plan_code
+        data_type: varchar
+      - name: plan_name
+        data_type: varchar
+      - name: plan_tier
+        data_type: integer
+        data_tests:
+          - not_null
+      - name: is_add_on
+        data_type: boolean
+        description: "premium_support (tier 0), never sold alone."
+      - name: billing_interval
+        data_type: varchar
+      - name: interval_months
+        data_type: integer
+      - name: currency
+        data_type: varchar
+        description: "ISO 4217 currency of the amounts in local currency."
+      - name: unit_amount_minor
+        data_type: bigint
+      - name: unit_amount_local
+        data_type: decimal(38,2)
+      - name: monthly_list_price_local
+        data_type: decimal(38,6)
+        description: "Unit price per seat normalised to one month (annual / 12), rounded to 6 decimals."
+      - name: is_active
+        data_type: boolean
+      - name: price_created_at
+        data_type: timestamp
+
+  - name: dim_customer
+    description: "SCD2 customer dimension (grain: customer version) from billing customer events and retained CRM history. Includes one unknown member row (customer_key '-1')."
+    data_tests:
+      - no_overlapping_intervals:
+          arguments:
+            entity_column: "customer_id"
+            valid_from_column: "valid_from"
+            valid_to_column: "valid_to"
+    columns:
+      - name: customer_key
+        data_type: varchar
+        description: "md5(customer_id, valid_from); '-1' for the unknown member."
+        constraints:
+          - type: not_null
+          - type: primary_key
+      - name: customer_id
+        data_type: varchar
+        description: "Billing customer id (natural key)."
+        constraints:
+          - type: not_null
+      - name: version_number
+        data_type: integer
+        description: "1-based order of the version within the entity."
+      - name: valid_from
+        data_type: timestamp
+        description: "Start of the version, inclusive (UTC)."
+        constraints:
+          - type: not_null
+      - name: valid_to
+        data_type: timestamp
+        description: "End of the version, exclusive; NULL for the current version."
+      - name: is_current
+        data_type: boolean
+        description: "True for the open-ended version."
+      - name: crm_account_id
+        data_type: varchar
+      - name: customer_name
+        data_type: varchar
+        description: "Synthetic customer name (PII class). Masked by SECURITY.PII_STRING_MASK when enterprise policies are enabled."
+      - name: email
+        data_type: varchar
+        description: "Synthetic billing email, @example.com only (PII class). Masked by SECURITY.PII_STRING_MASK when enterprise policies are enabled."
+      - name: currency
+        data_type: varchar
+        description: "ISO 4217 currency of the amounts in local currency."
+      - name: country_code
+        data_type: varchar
+        description: "ISO-3166 alpha-2 (billing first, CRM as fallback)."
+      - name: crm_account_name
+        data_type: varchar
+      - name: segment
+        data_type: varchar
+        description: "CRM segment valid at the time; UNKNOWN without CRM data."
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["SMB", "MID_MARKET", "ENTERPRISE", "UNKNOWN"]
+      - name: region
+        data_type: varchar
+        description: "CRM region valid at the time; UNKNOWN without CRM data. Row access policy column on mart_account_health."
+      - name: industry
+        data_type: varchar
+      - name: employee_band
+        data_type: varchar
+      - name: customer_tier
+        data_type: varchar
+      - name: has_crm_data
+        data_type: boolean
+        description: "False until a CRM account version exists at valid_from (late reference data)."
+      - name: is_crm_deleted
+        data_type: boolean
+        description: "CRM marked the account deleted in the version valid at valid_from."
+      - name: customer_created_at
+        data_type: timestamp
+      - name: is_unknown_member
+        data_type: boolean
+        description: "True only for the '-1' row."
+
+  - name: dim_subscription
+    description: "SCD2 over effective subscription state (grain: subscription version), ordered by (occurred_at, entity_version); superseded events excluded."
+    data_tests:
+      - no_overlapping_intervals:
+          arguments:
+            entity_column: "subscription_id"
+            valid_from_column: "valid_from"
+            valid_to_column: "valid_to"
+    columns:
+      - name: subscription_key
+        data_type: varchar
+        description: "Surrogate key of the dim_subscription version (md5 of subscription_id, entity_version)."
+        constraints:
+          - type: not_null
+          - type: primary_key
+      - name: subscription_id
+        data_type: varchar
+        description: "Billing subscription id (natural key)."
+        constraints:
+          - type: not_null
+      - name: customer_id
+        data_type: varchar
+        description: "Billing customer id (natural key)."
+      - name: version_number
+        data_type: integer
+        description: "1-based order of the version within the entity."
+      - name: entity_version
+        data_type: integer
+      - name: event_id
+        data_type: varchar
+      - name: event_type
+        data_type: varchar
+      - name: valid_from
+        data_type: timestamp
+        description: "Start of the version, inclusive (UTC)."
+        constraints:
+          - type: not_null
+      - name: valid_to
+        data_type: timestamp
+        description: "End of the version, exclusive; NULL for the current version."
+      - name: is_current
+        data_type: boolean
+        description: "True for the open-ended version."
+      - name: status
+        data_type: varchar
+        description: "Latest status."
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["trialing", "active", "past_due", "canceled"]
+      - name: currency
+        data_type: varchar
+        description: "ISO 4217 currency of the amounts in local currency."
+      - name: billing_interval
+        data_type: varchar
+      - name: interval_months
+        data_type: integer
+      - name: primary_price_id
+        data_type: varchar
+      - name: primary_plan_code
+        data_type: varchar
+        description: "Plan of the highest-tier non add-on item."
+      - name: primary_plan_tier
+        data_type: integer
+      - name: seats
+        data_type: bigint
+        description: "Quantity of the primary item."
+      - name: item_count
+        data_type: integer
+      - name: has_premium_support
+        data_type: boolean
+      - name: coupon_id
+        data_type: varchar
+      - name: discount_percent_off
+        data_type: integer
+      - name: discount_duration
+        data_type: varchar
+      - name: discount_start
+        data_type: timestamp
+      - name: discount_end
+        data_type: timestamp
+      - name: trial_start
+        data_type: timestamp
+      - name: trial_end
+        data_type: timestamp
+      - name: current_period_start
+        data_type: timestamp
+      - name: current_period_end
+        data_type: timestamp
+      - name: cancel_at_period_end
+        data_type: boolean
+      - name: canceled_at
+        data_type: timestamp
+      - name: ended_at
+        data_type: timestamp
+      - name: cancellation_reason
+        data_type: varchar
+      - name: start_date
+        data_type: timestamp
+      - name: collection_method
+        data_type: varchar
+
+  - name: fct_subscription_events
+    description: "One row per effective subscription event with change classification and MRR before/after (constant currency, valued at the event instant)."
+    columns:
+      - name: subscription_key
+        data_type: varchar
+        description: "Surrogate key of the dim_subscription version (md5 of subscription_id, entity_version)."
+        constraints:
+          - type: not_null
+          - type: primary_key
+      - name: event_id
+        data_type: varchar
+        data_tests:
+          - unique
+          - not_null
+      - name: event_type
+        data_type: varchar
+      - name: subscription_id
+        data_type: varchar
+        description: "Billing subscription id (natural key)."
+      - name: customer_id
+        data_type: varchar
+        description: "Billing customer id (natural key)."
+      - name: customer_key
+        data_type: varchar
+        description: "{{ doc('customer_key') }}"
+        constraints:
+          - type: not_null
+        data_tests:
+          - relationships:
+              arguments:
+                to: "ref('dim_customer')"
+                field: "customer_key"
+      - name: occurred_at
+        data_type: timestamp
+        constraints:
+          - type: not_null
+      - name: entity_version
+        data_type: integer
+      - name: version_number
+        data_type: integer
+        description: "1-based order of the version within the entity."
+      - name: change_type
+        data_type: varchar
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["trial_started", "created", "trial_converted", "trial_expired", "canceled", "payment_past_due", "payment_recovered", "plan_upgrade", "plan_downgrade", "plan_change", "seats_increase", "seats_decrease", "add_on_change", "cancellation_scheduled", "cancellation_withdrawn", "discount_change", "renewal", "other"]
+      - name: status
+        data_type: varchar
+        description: "Latest status."
+      - name: previous_status
+        data_type: varchar
+      - name: plan_code
+        data_type: varchar
+      - name: previous_plan_code
+        data_type: varchar
+      - name: seats
+        data_type: bigint
+      - name: previous_seats
+        data_type: bigint
+      - name: cancellation_reason
+        data_type: varchar
+      - name: mrr_usd_before
+        data_type: decimal(38,6)
+        description: "MRR of the previous state valued at this event's occurred_at."
+      - name: mrr_usd_after
+        data_type: decimal(38,6)
+        description: "MRR of the new state at occurred_at."
+      - name: mrr_usd_delta
+        data_type: decimal(38,6)
+
+  - name: fct_daily_subscription_snapshot
+    description: "Subscription x day (incremental, range replacement of every day >= reprocess_from; spec 4.1). End-of-day state and MRR from the first event day until as_of_date or the day the subscription reaches its final canceled state."
+    constraints:
+      - type: primary_key
+        columns: ["date_day", "subscription_id"]
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["date_day", "subscription_id"]
+    columns:
+      - name: date_day
+        data_type: date
+        description: "UTC calendar day."
+        constraints:
+          - type: not_null
+      - name: subscription_id
+        data_type: varchar
+        description: "Billing subscription id (natural key)."
+        constraints:
+          - type: not_null
+      - name: customer_id
+        data_type: varchar
+        description: "Billing customer id (natural key)."
+      - name: subscription_key
+        data_type: varchar
+        description: "Surrogate key of the dim_subscription version (md5 of subscription_id, entity_version)."
+        constraints:
+          - type: not_null
+        data_tests:
+          - relationships:
+              arguments:
+                to: "ref('dim_subscription')"
+                field: "subscription_key"
+      - name: customer_key
+        data_type: varchar
+        description: "{{ doc('customer_key') }}"
+        constraints:
+          - type: not_null
+        data_tests:
+          - relationships:
+              arguments:
+                to: "ref('dim_customer')"
+                field: "customer_key"
+      - name: status
+        data_type: varchar
+        description: "Latest status."
+      - name: currency
+        data_type: varchar
+        description: "ISO 4217 currency of the amounts in local currency."
+      - name: billing_interval
+        data_type: varchar
+      - name: plan_code
+        data_type: varchar
+      - name: seats
+        data_type: bigint
+      - name: discount_percent_applied
+        data_type: integer
+        description: "Discount percent in force just before the end of the day."
+      - name: is_mrr_contributing
+        data_type: boolean
+        description: "True when status is active or past_due."
+      - name: mrr_local
+        data_type: decimal(38,6)
+        description: "MRR in the subscription currency (no FX)."
+      - name: mrr_usd
+        data_type: decimal(38,6)
+        description: "{{ doc('mrr_usd') }}"
+        constraints:
+          - type: not_null
+      - name: source_watermark
+        data_type: timestamp
+        description: "{{ doc('source_watermark') }}"
+      - name: crm_watermark
+        data_type: timestamp
+        description: "{{ doc('crm_watermark') }}"
+      - name: retraction_watermark
+        data_type: timestamp
+        description: "Maximum ops.event_retractions retracted_at visible to the run (operator retractions remove CLEAN rows)."
+
+  - name: fct_invoices
+    description: "One row per invoice (latest state) with lifecycle timestamps; local, minor-unit and USD (spot at invoice date) amounts."
+    columns:
+      - name: invoice_id
+        data_type: varchar
+        description: "Billing invoice id."
+        constraints:
+          - type: not_null
+          - type: primary_key
+      - name: customer_id
+        data_type: varchar
+        description: "Billing customer id (natural key)."
+      - name: customer_key
+        data_type: varchar
+        description: "{{ doc('customer_key') }}"
+        constraints:
+          - type: not_null
+        data_tests:
+          - relationships:
+              arguments:
+                to: "ref('dim_customer')"
+                field: "customer_key"
+      - name: subscription_id
+        data_type: varchar
+        description: "Billing subscription id (natural key)."
+      - name: status
+        data_type: varchar
+        description: "Latest status."
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["open", "paid", "void", "uncollectible"]
+      - name: billing_reason
+        data_type: varchar
+      - name: currency
+        data_type: varchar
+        description: "ISO 4217 currency of the amounts in local currency."
+      - name: invoice_date
+        data_type: timestamp
+        description: "Invoice date (set at finalization), UTC."
+      - name: due_date
+        data_type: timestamp
+      - name: period_start
+        data_type: timestamp
+      - name: period_end
+        data_type: timestamp
+      - name: attempt_count
+        data_type: integer
+      - name: next_payment_attempt
+        data_type: timestamp
+      - name: finalized_at
+        data_type: timestamp
+      - name: paid_at
+        data_type: timestamp
+      - name: voided_at
+        data_type: timestamp
+      - name: marked_uncollectible_at
+        data_type: timestamp
+      - name: subtotal_minor
+        data_type: bigint
+      - name: discount_total_minor
+        data_type: bigint
+      - name: total_minor
+        data_type: bigint
+        constraints:
+          - type: not_null
+      - name: amount_paid_minor
+        data_type: bigint
+      - name: amount_remaining_minor
+        data_type: bigint
+      - name: total_local
+        data_type: decimal(38,2)
+      - name: amount_paid_local
+        data_type: decimal(38,2)
+      - name: amount_remaining_local
+        data_type: decimal(38,2)
+      - name: fx_rate_to_usd
+        data_type: decimal(38,10)
+        description: "Spot rate of the transaction date from int_fx_daily_rates (forward filled)."
+        data_tests:
+          - not_null
+      - name: subtotal_usd
+        data_type: decimal(38,6)
+      - name: discount_total_usd
+        data_type: decimal(38,6)
+      - name: total_usd
+        data_type: decimal(38,6)
+      - name: amount_paid_usd
+        data_type: decimal(38,6)
+      - name: amount_remaining_usd
+        data_type: decimal(38,6)
+      - name: tax_behavior
+        data_type: varchar
+
+  - name: fct_invoice_lines
+    description: "One row per line of the latest invoice snapshot."
+    columns:
+      - name: invoice_line_key
+        data_type: varchar
+        description: "md5(invoice_id, line_id)."
+        constraints:
+          - type: not_null
+          - type: primary_key
+      - name: invoice_id
+        data_type: varchar
+        description: "Billing invoice id."
+        constraints:
+          - type: not_null
+        data_tests:
+          - relationships:
+              arguments:
+                to: "ref('fct_invoices')"
+                field: "invoice_id"
+      - name: line_id
+        data_type: varchar
+      - name: line_index
+        data_type: integer
+      - name: customer_id
+        data_type: varchar
+        description: "Billing customer id (natural key)."
+      - name: customer_key
+        data_type: varchar
+        description: "{{ doc('customer_key') }}"
+      - name: subscription_id
+        data_type: varchar
+        description: "Billing subscription id (natural key)."
+      - name: invoice_status
+        data_type: varchar
+      - name: invoice_date
+        data_type: timestamp
+        description: "Invoice date (set at finalization), UTC."
+      - name: line_type
+        data_type: varchar
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["subscription", "proration"]
+      - name: price_id
+        data_type: varchar
+        description: "Immutable price id; a price change creates a new price_id."
+      - name: plan_code
+        data_type: varchar
+      - name: quantity
+        data_type: bigint
+      - name: period_start
+        data_type: timestamp
+      - name: period_end
+        data_type: timestamp
+      - name: description
+        data_type: varchar
+      - name: currency
+        data_type: varchar
+        description: "ISO 4217 currency of the amounts in local currency."
+      - name: amount_minor
+        data_type: bigint
+        description: "Signed; proration credits are negative."
+      - name: discount_amount_minor
+        data_type: bigint
+      - name: net_amount_minor
+        data_type: bigint
+      - name: amount_local
+        data_type: decimal(38,2)
+      - name: discount_amount_local
+        data_type: decimal(38,2)
+      - name: net_amount_local
+        data_type: decimal(38,2)
+      - name: fx_rate_to_usd
+        data_type: decimal(38,10)
+        description: "Spot rate of the transaction date from int_fx_daily_rates (forward filled)."
+      - name: net_amount_usd
+        data_type: decimal(38,6)
+
+  - name: fct_payments
+    description: "One row per payment attempt; USD at the spot rate of the attempt date."
+    data_tests:
+      # First-attempt and dunning metrics count invoices by attempt 1; a second attempt 1
+      # with a new payment_id would double them.
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["invoice_id", "attempt_number"]
+    columns:
+      - name: payment_id
+        data_type: varchar
+        description: "Payment attempt id."
+        constraints:
+          - type: not_null
+          - type: primary_key
+      - name: invoice_id
+        data_type: varchar
+        description: "Billing invoice id."
+        data_tests:
+          - relationships:
+              arguments:
+                to: "ref('fct_invoices')"
+                field: "invoice_id"
+              config:
+                severity: warn
+      - name: customer_id
+        data_type: varchar
+        description: "Billing customer id (natural key)."
+      - name: customer_key
+        data_type: varchar
+        description: "{{ doc('customer_key') }}"
+        constraints:
+          - type: not_null
+        data_tests:
+          - relationships:
+              arguments:
+                to: "ref('dim_customer')"
+                field: "customer_key"
+      - name: attempt_number
+        data_type: integer
+      - name: is_first_attempt
+        data_type: boolean
+      - name: status
+        data_type: varchar
+        description: "Latest status."
+      - name: is_succeeded
+        data_type: boolean
+      - name: failure_code
+        data_type: varchar
+      - name: attempted_at
+        data_type: timestamp
+      - name: currency
+        data_type: varchar
+        description: "ISO 4217 currency of the amounts in local currency."
+      - name: amount_minor
+        data_type: bigint
+      - name: amount_local
+        data_type: decimal(38,2)
+      - name: fx_rate_to_usd
+        data_type: decimal(38,10)
+        description: "Spot rate of the transaction date from int_fx_daily_rates (forward filled)."
+      - name: amount_usd
+        data_type: decimal(38,6)
+        data_tests:
+          - not_null
+
+  - name: fct_refunds
+    description: "One row per refund; USD at the spot rate of the refund date."
+    columns:
+      - name: refund_id
+        data_type: varchar
+        description: "Refund id."
+        constraints:
+          - type: not_null
+          - type: primary_key
+      - name: payment_id
+        data_type: varchar
+        description: "Payment attempt id."
+        data_tests:
+          - relationships:
+              arguments:
+                to: "ref('fct_payments')"
+                field: "payment_id"
+      - name: invoice_id
+        data_type: varchar
+        description: "Billing invoice id."
+      - name: customer_id
+        data_type: varchar
+        description: "Billing customer id (natural key)."
+      - name: customer_key
+        data_type: varchar
+        description: "{{ doc('customer_key') }}"
+        constraints:
+          - type: not_null
+        data_tests:
+          - relationships:
+              arguments:
+                to: "ref('dim_customer')"
+                field: "customer_key"
+      - name: reason
+        data_type: varchar
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["requested_by_customer", "service_issue", "duplicate", "subscription_canceled"]
+      - name: refunded_at
+        data_type: timestamp
+      - name: currency
+        data_type: varchar
+        description: "ISO 4217 currency of the amounts in local currency."
+      - name: amount_minor
+        data_type: bigint
+      - name: amount_local
+        data_type: decimal(38,2)
+      - name: fx_rate_to_usd
+        data_type: decimal(38,10)
+        description: "Spot rate of the transaction date from int_fx_daily_rates (forward filled)."
+      - name: amount_usd
+        data_type: decimal(38,6)
+        data_tests:
+          - not_null
+
+  - name: fct_daily_account_usage
+    description: "Customer x UTC day with at least one usage event (incremental, range replacement of every day >= reprocess_from with change-driven reprocessing and a lookback; spec 4.1)."
+    constraints:
+      - type: primary_key
+        columns: ["date_day", "customer_id"]
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["date_day", "customer_id"]
+    columns:
+      - name: date_day
+        data_type: date
+        description: "UTC calendar day."
+        constraints:
+          - type: not_null
+      - name: customer_id
+        data_type: varchar
+        description: "Billing customer id (natural key)."
+        constraints:
+          - type: not_null
+      - name: customer_key
+        data_type: varchar
+        description: "{{ doc('customer_key') }}"
+        constraints:
+          - type: not_null
+        data_tests:
+          - relationships:
+              arguments:
+                to: "ref('dim_customer')"
+                field: "customer_key"
+      - name: event_count
+        data_type: bigint
+      - name: active_users
+        data_type: bigint
+        description: "Distinct user_id on the day."
+      - name: login_count
+        data_type: bigint
+      - name: dashboard_view_count
+        data_type: bigint
+      - name: report_created_count
+        data_type: bigint
+      - name: export_run_count
+        data_type: bigint
+      - name: api_call_count
+        data_type: bigint
+      - name: total_duration_ms
+        data_type: bigint
+      - name: source_watermark
+        data_type: timestamp
+        description: "Maximum usage _cdc_processed_at visible to the run that wrote the row."
+      - name: billing_watermark
+        data_type: timestamp
+        description: "Maximum billing _cdc_processed_at visible to the run (billing customer events move customer_key)."
+      - name: crm_watermark
+        data_type: timestamp
+        description: "{{ doc('crm_watermark') }}"
+      - name: retraction_watermark
+        data_type: timestamp
+        description: "Maximum ops.event_retractions retracted_at visible to the run (operator retractions remove CLEAN rows)."

@@ -1,0 +1,1 @@
+{"event_id":"use_ee374415c089b8d9","event_name":"export_run","occurred_at":"2025-08-31T12:18:22Z","received_at":"2025-08-31T12:18:58Z","customer_id":"cus_000015","user_id":"usr_000015_04","properties":{"feature":"exports","duration_ms":11082,"client":{"platform":"android","app_version":"4.19.0"}}}

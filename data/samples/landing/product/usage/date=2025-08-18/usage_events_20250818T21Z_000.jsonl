@@ -1,0 +1,1 @@
+{"event_id":"use_41ea33b6fec3fb0b","event_name":"dashboard_viewed","occurred_at":"2025-08-18T21:03:08Z","received_at":"2025-08-18T21:04:28Z","customer_id":"cus_000016","user_id":"usr_000016_91","properties":{"feature":"dashboards","duration_ms":6182,"client":{"platform":"web","app_version":"4.19.0"}}}

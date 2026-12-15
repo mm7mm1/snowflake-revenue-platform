@@ -1,0 +1,1 @@
+{"event_id":"use_4431b4d3fac7086d","event_name":"api_call","occurred_at":"2025-08-24T13:33:31Z","received_at":"2025-08-24T13:34:11Z","customer_id":"cus_000006","user_id":"usr_000006_31","properties":{"feature":"api","duration_ms":3262,"client":{"platform":"api","app_version":"4.19.0"}}}

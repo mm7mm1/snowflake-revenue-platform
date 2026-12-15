@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at,customer_tier
+ACC-000002,Account 000002,cus_000002,ENTERPRISE,Software,DE,EMEA,owner.000002@example.com,11-50,false,2024-03-01T00:00:00Z,strategic

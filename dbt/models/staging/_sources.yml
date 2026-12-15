@@ -1,0 +1,105 @@
+sources:
+  - name: clean
+    description: >
+      Deduplicated, contract-validated events written by the CDC step (specification 3.2):
+      Snowflake streams + tasks, or the local simulation. One row per event_id, insert-only.
+    schema: clean
+    config:
+      loaded_at_field: _cdc_processed_at
+    tables:
+      - name: billing_events
+        description: Billing provider webhook events, one row per event_id (first delivered copy).
+        config:
+          freshness:
+            warn_after: {count: 3, period: hour}
+            error_after: {count: 12, period: hour}
+        columns:
+          - name: event_id
+            description: Provider event id; redelivered duplicates share it.
+            data_tests:
+              - unique
+              - not_null
+          - name: event_type
+            description: One of the event types in specification 2.1.
+          - name: occurred_at
+            description: Business-effective UTC timestamp.
+          - name: entity_type
+            description: price, customer, subscription, invoice, payment or refund.
+          - name: entity_id
+            description: Id of the entity the snapshot in data.object describes.
+          - name: entity_version
+            description: Per-entity counter; with occurred_at it orders entity state.
+          - name: supersedes_event_id
+            description: Set on historical corrections; the referenced event is excluded downstream.
+          - name: payload
+            description: Full event envelope (VARIANT / JSON).
+          - name: _cdc_processed_at
+            description: Commit timestamp of the CDC batch; monotonic because CDC is serialized.
+
+      - name: product_usage_events
+        description: Product usage events, one row per event_id.
+        config:
+          freshness:
+            warn_after: {count: 1, period: hour}
+            error_after: {count: 6, period: hour}
+        columns:
+          - name: event_id
+            data_tests:
+              - unique
+              - not_null
+          - name: customer_id
+            description: Billing customer id reported by the product SDK.
+          - name: _cdc_processed_at
+            description: Commit timestamp of the CDC batch.
+
+  - name: raw
+    description: Lossless landing tables (specification 3.1). JSON lines are kept as text.
+    schema: raw
+    config:
+      loaded_at_field: _ingested_at
+    tables:
+      - name: billing_events
+        description: One row per delivered billing line, including duplicates and invalid JSON.
+      - name: product_usage_events
+        description: One row per delivered usage line.
+      - name: crm_accounts
+        description: >
+          Daily CRM account exports, all columns VARCHAR. Columns added by the source
+          (customer_tier from schema_change_date) appear through schema evolution.
+        config:
+          freshness:
+            warn_after: {count: 30, period: hour}
+            error_after: {count: 54, period: hour}
+      - name: fx_rates
+        description: Daily FX files (no weekend files); restatements republish a rate_date.
+        config:
+          freshness:
+            warn_after: {count: 4, period: day}
+            error_after: {count: 6, period: day}
+
+  - name: quarantine
+    description: Rejected records with error codes, written by CDC.
+    schema: quarantine
+    tables:
+      - name: billing_events_rejected
+        description: >
+          INVALID_JSON, CONTRACT_VIOLATION, PAYLOAD_CONFLICT and RETRACTED billing lines, one
+          record per RAW row identity and error code (quarantine_id).
+      - name: product_usage_events_rejected
+        description: Rejected usage lines.
+
+  - name: ops
+    description: Pipeline audit tables written by ingestion and CDC.
+    schema: ops
+    tables:
+      - name: ingestion_batches
+        description: One row per load batch per source.
+      - name: file_load_audit
+        description: One row per file per load batch.
+      - name: cdc_runs
+        description: One row per CDC batch.
+      - name: event_retractions
+        description: >
+          Operator retractions of CLEAN events (OPS.SP_RETRACT_EVENT / srp retract-event).
+          A change source of the daily facts: retracted_at is its own clock, occurred_at the
+          first day the retraction changes.

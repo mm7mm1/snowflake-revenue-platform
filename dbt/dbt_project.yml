@@ -1,0 +1,79 @@
+name: srp
+version: "1.0.0"
+config-version: 2
+profile: srp
+require-dbt-version: [">=1.10.0", "<1.13.0"]
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+analysis-paths: ["analyses"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages", "logs"]
+
+flags:
+  require_generic_test_arguments_property: true
+
+vars:
+  # Upper bound of every time series (macro get_as_of_date). Unset = max occurred_at date of
+  # CLEAN.BILLING_EVENTS rows committed before the invocation started. Scheduled production
+  # runs and historical reruns pass it explicitly.
+  as_of_date: null
+  snapshot_lookback_days: 3
+  # Minutes of CDC rows re-examined before the stored watermark. Unset = 60 on Snowflake
+  # (late commit visibility), 0 locally (one process); see macro watermark_safety_minutes.
+  watermark_safety_minutes: null
+  usage_lookback_days: 3
+  calendar_start_date: "2020-01-01"
+  calendar_end_date: "2030-12-31"
+  volume_anomaly_window_days: 14
+  volume_anomaly_min_history_days: 7
+  volume_anomaly_min_median: 20
+  volume_anomaly_lower_ratio: 0.5
+  volume_anomaly_upper_ratio: 2.0
+  # Snowflake only. Masking and row access policies need Enterprise edition.
+  enable_enterprise_policies: false
+  # Snowflake only. Defaults to the profile warehouse when unset.
+  dynamic_table_warehouse: null
+  # Snowflake only. TARGET_LAG of mart_dunning_queue: null = refreshed by each dbt run
+  # (dev/test), '1 hour' in production (see the model header).
+  dunning_queue_target_lag: null
+  # Local failure drills only: the named model fails before it runs (see simulate_failure_guard).
+  simulate_failure_model: null
+
+on-run-end:
+  - "{{ log_run_results(results) }}"
+
+models:
+  srp:
+    +pre-hook:
+      - "{{ simulate_failure_guard() }}"
+    +persist_docs:
+      relation: true
+      columns: true
+    staging:
+      +schema: staging
+      +materialized: view
+    intermediate:
+      +schema: intermediate
+      +materialized: view
+    core:
+      +schema: core
+      +materialized: table
+      +contract:
+        enforced: true
+    marts:
+      +schema: marts
+      +materialized: table
+      +contract:
+        enforced: true
+    monitoring:
+      +schema: monitoring
+      +materialized: table
+
+seeds:
+  srp:
+    +schema: staging
+    schema_expected_keys:
+      +schema: monitoring

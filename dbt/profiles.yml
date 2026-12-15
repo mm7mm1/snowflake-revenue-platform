@@ -1,0 +1,74 @@
+# Profile for the srp project. No secrets live here: every credential comes from the
+# environment. Run from the repository root:
+#   uv run dbt build --target local --project-dir dbt --profiles-dir dbt
+srp:
+  target: local
+  outputs:
+    # LOCAL SIMULATION. DuckDB resolves a relative path against the working directory of
+    # the dbt process, which is the repository root for every documented command.
+    local:
+      type: duckdb
+      path: "{{ env_var('SRP_DUCKDB_PATH', 'data/local/warehouse.duckdb') }}"
+      schema: staging
+      threads: 4
+      settings:
+        # TIMESTAMPTZ -> DATE conversions must not depend on the developer's time zone.
+        TimeZone: UTC
+
+    # Personal development in SRP_DEV with key-pair authentication (TYPE = SERVICE users
+    # cannot use passwords). Set SRP_SCHEMA_PREFIX to build into <prefix>_staging etc.
+    dev:
+      type: snowflake
+      account: "{{ env_var('SNOWFLAKE_ACCOUNT') }}"
+      user: "{{ env_var('SNOWFLAKE_USER') }}"
+      private_key_path: "{{ env_var('SNOWFLAKE_PRIVATE_KEY_PATH') }}"
+      private_key_passphrase: "{{ env_var('SNOWFLAKE_PRIVATE_KEY_PASSPHRASE', '') }}"
+      role: SRP_DEV_TRANSFORMER
+      warehouse: SRP_DEV_TRANSFORM_WH
+      database: "{{ env_var('SRP_DATABASE', 'SRP_DEV') }}"
+      schema: STAGING
+      threads: 8
+      query_tag: "srp:dev:dbt"
+      client_session_keep_alive: false
+      connect_retries: 2
+
+    # Shared test environment, same key-pair method (service user SRP_TEST_TRANSFORM_SVC).
+    test:
+      type: snowflake
+      account: "{{ env_var('SNOWFLAKE_ACCOUNT') }}"
+      user: "{{ env_var('SNOWFLAKE_USER') }}"
+      private_key_path: "{{ env_var('SNOWFLAKE_PRIVATE_KEY_PATH') }}"
+      private_key_passphrase: "{{ env_var('SNOWFLAKE_PRIVATE_KEY_PASSPHRASE', '') }}"
+      role: SRP_TEST_TRANSFORMER
+      warehouse: SRP_TEST_TRANSFORM_WH
+      database: "{{ env_var('SRP_DATABASE', 'SRP_TEST') }}"
+      schema: STAGING
+      threads: 8
+      query_tag: "srp:test:dbt"
+      client_session_keep_alive: false
+      connect_retries: 2
+
+    # GitHub Actions against SRP_TEST with workload identity federation (OIDC): no stored
+    # key. snowflakedb/snowflake-actions with use-oidc: true exports SNOWFLAKE_TOKEN. The
+    # Snowflake user must be TYPE = SERVICE with WORKLOAD_IDENTITY = (TYPE = OIDC ...).
+    # dbt-snowflake 1.12 selects this with `authenticator: workload_identity` (its
+    # SnowflakeCredentials has no `method` field, although one docs page shows `method`).
+    # GitHub OIDC tokens expire after about five minutes; the token is only checked when a
+    # connection is opened, so connections are opened at the start of the run and reused.
+    # Keep threads modest so no new connection is needed after the token has expired.
+    ci:
+      type: snowflake
+      account: "{{ env_var('SNOWFLAKE_ACCOUNT') }}"
+      user: "{{ env_var('SNOWFLAKE_USER') }}"
+      authenticator: workload_identity
+      workload_identity_provider: oidc
+      token: "{{ env_var('SNOWFLAKE_TOKEN') }}"
+      role: SRP_TEST_TRANSFORMER
+      warehouse: SRP_TEST_TRANSFORM_WH
+      database: SRP_TEST
+      schema: STAGING
+      threads: 4
+      reuse_connections: true
+      query_tag: "srp:ci:dbt"
+      client_session_keep_alive: false
+      connect_retries: 2

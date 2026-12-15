@@ -1,0 +1,114 @@
+{
+  "contract": "crm_accounts",
+  "description": "Daily incremental CRM account export (spec 2.3). Header row, comma separated, RFC-4180 quoting, UTF-8.",
+  "format": {
+    "type": "csv",
+    "header": true,
+    "delimiter": ",",
+    "quoting": "rfc4180",
+    "encoding": "utf-8"
+  },
+  "versions": {
+    "1": "initial columns",
+    "2": "adds trailing customer_tier from schema_change_date"
+  },
+  "columns": [
+    {
+      "name": "account_id",
+      "type": "string",
+      "nullable": false,
+      "pattern": "^ACC-[A-Z0-9]+$",
+      "since_version": 1
+    },
+    {
+      "name": "account_name",
+      "type": "string",
+      "nullable": false,
+      "since_version": 1
+    },
+    {
+      "name": "billing_customer_id",
+      "type": "string",
+      "nullable": true,
+      "pattern": "^cus_[A-Za-z0-9]+$",
+      "since_version": 1
+    },
+    {
+      "name": "segment",
+      "type": "string",
+      "nullable": false,
+      "allowed_values": [
+        "SMB",
+        "MID_MARKET",
+        "ENTERPRISE"
+      ],
+      "since_version": 1
+    },
+    {
+      "name": "industry",
+      "type": "string",
+      "nullable": true,
+      "since_version": 1
+    },
+    {
+      "name": "country_code",
+      "type": "string",
+      "nullable": false,
+      "pattern": "^[A-Z]{2}$",
+      "since_version": 1
+    },
+    {
+      "name": "region",
+      "type": "string",
+      "nullable": false,
+      "allowed_values": [
+        "NA",
+        "EMEA",
+        "APAC",
+        "LATAM"
+      ],
+      "since_version": 1
+    },
+    {
+      "name": "owner_email",
+      "type": "string",
+      "nullable": true,
+      "pattern": "^[A-Za-z0-9._%+-]+@example\\.com$",
+      "since_version": 1
+    },
+    {
+      "name": "employee_band",
+      "type": "string",
+      "nullable": true,
+      "since_version": 1
+    },
+    {
+      "name": "is_deleted",
+      "type": "boolean",
+      "nullable": false,
+      "allowed_values": [
+        "true",
+        "false"
+      ],
+      "since_version": 1
+    },
+    {
+      "name": "modified_at",
+      "type": "timestamp",
+      "nullable": false,
+      "since_version": 1
+    },
+    {
+      "name": "customer_tier",
+      "type": "string",
+      "nullable": true,
+      "allowed_values": [
+        "standard",
+        "strategic"
+      ],
+      "since_version": 2
+    }
+  ],
+  "unknown_columns": "allow_and_report",
+  "column_order": "v1 columns first, in this order; later versions only append columns"
+}

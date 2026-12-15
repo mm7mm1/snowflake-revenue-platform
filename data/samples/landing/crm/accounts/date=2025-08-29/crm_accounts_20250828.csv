@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at,customer_tier
+ACC-000024,Upland Studios 0024,cus_000024,MID_MARKET,Logistics,US,NA,account.owner11@example.com,201-1000,false,2025-08-28T16:51:51Z,standard

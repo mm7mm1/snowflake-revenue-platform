@@ -1,0 +1,5 @@
+# sqlfluff honours the templater setting only from the working directory, so the choice for
+# snowflake/ (Snowflake CLI <% name %> placeholders) lives here. Dialect, rules and sample
+# parameter values are in snowflake/.sqlfluff.
+[sqlfluff]
+templater = placeholder

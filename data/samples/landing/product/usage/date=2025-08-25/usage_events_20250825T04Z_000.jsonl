@@ -1,0 +1,1 @@
+{"event_id":"use_4a9cefa0cffc1167","event_name":"login","occurred_at":"2025-08-25T04:03:19Z","received_at":"2025-08-25T04:03:55Z","customer_id":"cus_000016","user_id":"usr_000016_58","properties":{"feature":"auth","duration_ms":1304,"client":{"platform":"web","app_version":"4.19.2"}}}

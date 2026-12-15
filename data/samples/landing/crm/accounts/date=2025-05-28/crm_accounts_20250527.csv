@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at,customer_tier
+ACC-000016,Eastern Media 0016,cus_000016,ENTERPRISE,Education,SG,APAC,account.owner09@example.com,5001+,false,2025-05-27T16:14:52Z,strategic

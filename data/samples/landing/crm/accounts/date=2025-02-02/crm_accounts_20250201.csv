@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at
+ACC-000004,Pine Bakery 0004,cus_000004,SMB,Education,US,NA,account.owner10@example.com,1-10,false,2025-02-01T06:19:53Z

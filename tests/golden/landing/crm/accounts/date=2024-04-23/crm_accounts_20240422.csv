@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at
+ACC-G00012,Golden Scenario 12,cus_g00012,SMB,Software,US,NA,account.owner01@example.com,11-50,false,2024-04-22T00:00:00Z

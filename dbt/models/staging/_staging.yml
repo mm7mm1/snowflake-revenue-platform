@@ -1,0 +1,179 @@
+models:
+  - name: stg_billing__events
+    description: >
+      All CLEAN billing events with typed envelope columns and is_superseded. Superseded
+      events stay visible here for audit; every downstream model excludes them.
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]
+      - name: entity_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["price", "customer", "subscription", "invoice", "payment", "refund"]
+      - name: occurred_at
+        description: Business-effective time, UTC.
+        data_tests: [not_null]
+      - name: is_superseded
+        description: True when any event's supersedes_event_id references this event.
+        data_tests: [not_null]
+      - name: source_region
+        description: schema_version 2 envelope addition; NULL before schema_change_date.
+
+  - name: stg_billing__prices
+    description: Latest snapshot per price.
+    columns:
+      - name: price_id
+        data_tests: [unique, not_null]
+      - name: billing_interval
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["month", "year"]
+      - name: currency
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["USD", "EUR", "GBP"]
+
+  - name: stg_billing__customers
+    description: One row per non-superseded billing customer event.
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]
+      - name: customer_id
+        data_tests: [not_null]
+      - name: email
+        description: Synthetic PII (@example.com). Masked on Snowflake when policies are enabled downstream.
+
+  - name: stg_billing__subscription_events
+    description: One row per non-superseded subscription event; data.object is the full snapshot.
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]
+      - name: subscription_id
+        data_tests: [not_null]
+      - name: customer_id
+        data_tests: [not_null]
+      - name: status
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["trialing", "active", "past_due", "canceled"]
+      - name: cancellation_reason
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["customer_request", "payment_failed", "trial_expired"]
+
+  - name: stg_billing__subscription_items
+    description: Subscription event x item (items array flattened).
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["event_id", "item_index"]
+    columns:
+      - name: quantity
+        data_tests:
+          - expression_is_true:
+              arguments:
+                expression: "quantity > 0"
+      - name: unit_amount
+        data_tests: [not_null]
+
+  - name: stg_billing__invoices
+    description: One row per non-superseded invoice event.
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]
+      - name: status
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["open", "paid", "void", "uncollectible"]
+
+  - name: stg_billing__invoice_lines
+    description: Lines of the latest snapshot of each invoice.
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["invoice_id", "line_id"]
+    columns:
+      - name: line_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["subscription", "proration"]
+
+  - name: stg_billing__payments
+    description: Latest snapshot per payment attempt.
+    columns:
+      - name: payment_id
+        data_tests: [unique, not_null]
+      - name: status
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["succeeded", "failed"]
+      - name: attempt_number
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [1, 2, 3, 4]
+                quote: false
+
+  - name: stg_billing__refunds
+    description: Latest snapshot per refund.
+    columns:
+      - name: refund_id
+        data_tests: [unique, not_null]
+      - name: amount
+        data_tests:
+          - expression_is_true:
+              arguments:
+                expression: "amount > 0"
+
+  - name: stg_crm__accounts
+    description: >
+      One row per CRM account version (account_id, modified_at); re-exported copies are
+      collapsed. customer_tier is NULL until the source adds the column.
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["account_id", "modified_at"]
+    columns:
+      - name: segment
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["SMB", "MID_MARKET", "ENTERPRISE"]
+      - name: region
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["NA", "EMEA", "APAC", "LATAM"]
+
+  - name: stg_fx__rates
+    description: One rate per currency and rate_date; the latest published_at wins (restatements).
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["currency", "rate_date"]
+    columns:
+      - name: rate_to_usd
+        data_tests:
+          - not_null
+          - expression_is_true:
+              arguments:
+                expression: "rate_to_usd > 0"
+
+  - name: stg_product__usage_events
+    description: One row per usage event (deduplicated in CLEAN).
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]
+      - name: event_name
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["login", "dashboard_viewed", "report_created", "export_run", "api_call"]

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.srp.example.com/billing/payment.schema.json",
+  "title": "payment object (spec 2.1.5), one per attempt",
+  "type": "object",
+  "required": ["payment_id", "invoice_id", "customer_id", "amount", "currency", "status",
+               "failure_code", "attempt_number", "attempted_at"],
+  "properties": {
+    "payment_id": {"type": "string", "pattern": "^py_[A-Za-z0-9]+$"},
+    "invoice_id": {"type": "string", "pattern": "^in_[A-Za-z0-9]+$"},
+    "customer_id": {"type": "string", "pattern": "^cus_[A-Za-z0-9]+$"},
+    "amount": {"$ref": "common.schema.json#/$defs/minor_units", "minimum": 1},
+    "currency": {"$ref": "common.schema.json#/$defs/currency"},
+    "status": {"enum": ["succeeded", "failed"]},
+    "failure_code": {"enum": ["card_declined", "insufficient_funds", "expired_card", null]},
+    "attempt_number": {"type": "integer", "minimum": 1, "maximum": 4},
+    "attempted_at": {"$ref": "common.schema.json#/$defs/timestamp"}
+  },
+  "if": {"properties": {"status": {"const": "succeeded"}}},
+  "then": {"properties": {"failure_code": {"type": "null"}}},
+  "else": {"properties": {"failure_code": {"type": "string"}}}
+}

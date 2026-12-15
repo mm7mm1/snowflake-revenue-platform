@@ -1,0 +1,47 @@
+{
+  "contract": "fx_rates",
+  "description": "Daily spot rates to USD (spec 2.4). No files on weekends; a restatement republishes an earlier rate_date with a later published_at and the latest published_at wins.",
+  "format": {
+    "type": "csv",
+    "header": true,
+    "delimiter": ",",
+    "quoting": "rfc4180",
+    "encoding": "utf-8"
+  },
+  "versions": {
+    "1": "initial columns"
+  },
+  "columns": [
+    {
+      "name": "rate_date",
+      "type": "date",
+      "nullable": false,
+      "since_version": 1
+    },
+    {
+      "name": "currency",
+      "type": "string",
+      "nullable": false,
+      "allowed_values": [
+        "EUR",
+        "GBP"
+      ],
+      "since_version": 1
+    },
+    {
+      "name": "rate_to_usd",
+      "type": "decimal",
+      "nullable": false,
+      "minimum_exclusive": "0",
+      "since_version": 1
+    },
+    {
+      "name": "published_at",
+      "type": "timestamp",
+      "nullable": false,
+      "since_version": 1
+    }
+  ],
+  "unknown_columns": "allow_and_report",
+  "column_order": "v1 columns first, in this order; later versions only append columns"
+}

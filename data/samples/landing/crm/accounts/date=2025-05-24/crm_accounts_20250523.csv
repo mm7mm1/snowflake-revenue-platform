@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at,customer_tier
+ACC-000014,Harbor Bakery 0014,cus_000014,SMB,Retail,GB,EMEA,account.owner09@example.com,1-10,false,2025-05-23T20:51:21Z,standard

@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at,customer_tier
+ACC-000011,Slate Biotech 0011,cus_000011,SMB,Education,IT,EMEA,account.owner09@example.com,1-10,false,2025-03-25T17:04:03Z,standard

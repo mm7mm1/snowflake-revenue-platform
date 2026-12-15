@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at,customer_tier
+ACC-000015,Harbor Foods 0015,cus_000015,MID_MARKET,Media,BR,LATAM,account.owner02@example.com,201-1000,false,2025-05-26T16:22:09Z,standard

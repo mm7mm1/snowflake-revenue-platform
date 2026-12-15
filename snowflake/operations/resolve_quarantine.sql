@@ -1,0 +1,58 @@
+-- Dismiss quarantine records that will not be replayed (spec 3.2: RESOLUTION = 'DISMISSED'):
+-- PAYLOAD_CONFLICT after the decision to keep the CLEAN version, or genuinely bad records that
+-- the source will re-deliver. Who dismissed is in the query history; RESOLVED_AT is when.
+-- Run: snow sql -f snowflake/operations/resolve_quarantine.sql -D env=DEV -D source=billing
+--        -D error_code=PAYLOAD_CONFLICT -D from_date=2025-01-01 -D to_date=2025-01-08
+--        -D dry_run=TRUE
+-- dry_run=TRUE previews and updates nothing. The update is reversible (set RESOLVED_AT and
+-- RESOLUTION back to NULL); RAW and CLEAN are never touched. To remove a wrong CLEAN row use
+-- snowflake/operations/retract_event.sql instead.
+USE ROLE SRP_<% env %>_OWNER;
+USE DATABASE SRP_<% env %>;
+USE WAREHOUSE SRP_<% env %>_INGEST_WH;
+ALTER SESSION SET TIMEZONE = 'UTC';
+
+-- Preview, including the CLEAN version that was kept for conflicts.
+SELECT
+    q.EVENT_ID,
+    q.ERROR_CODE,
+    q.ERROR_DETAIL,
+    q._SOURCE_FILE,
+    q._SOURCE_FILE_ROW_NUMBER,
+    c._SOURCE_FILE AS kept_source_file,
+    c._CDC_PROCESSED_AT AS kept_at
+FROM QUARANTINE.BILLING_EVENTS_REJECTED AS q
+LEFT JOIN CLEAN.BILLING_EVENTS AS c
+    ON q.EVENT_ID = c.EVENT_ID
+WHERE
+    '<% source %>' = 'billing'
+    AND q.RESOLVED_AT IS NULL
+    AND q.ERROR_CODE = '<% error_code %>'
+    AND q.QUARANTINED_AT >= '<% from_date %>'::TIMESTAMP_TZ
+    AND q.QUARANTINED_AT < '<% to_date %>'::TIMESTAMP_TZ
+ORDER BY q.QUARANTINED_AT
+LIMIT 200;
+
+UPDATE QUARANTINE.BILLING_EVENTS_REJECTED
+SET
+    RESOLVED_AT = CURRENT_TIMESTAMP(),
+    RESOLUTION = 'DISMISSED'
+WHERE
+    '<% source %>' = 'billing'
+    AND NOT <% dry_run %>
+    AND RESOLVED_AT IS NULL
+    AND ERROR_CODE = '<% error_code %>'
+    AND QUARANTINED_AT >= '<% from_date %>'::TIMESTAMP_TZ
+    AND QUARANTINED_AT < '<% to_date %>'::TIMESTAMP_TZ;
+
+UPDATE QUARANTINE.PRODUCT_USAGE_EVENTS_REJECTED
+SET
+    RESOLVED_AT = CURRENT_TIMESTAMP(),
+    RESOLUTION = 'DISMISSED'
+WHERE
+    '<% source %>' = 'usage'
+    AND NOT <% dry_run %>
+    AND RESOLVED_AT IS NULL
+    AND ERROR_CODE = '<% error_code %>'
+    AND QUARANTINED_AT >= '<% from_date %>'::TIMESTAMP_TZ
+    AND QUARANTINED_AT < '<% to_date %>'::TIMESTAMP_TZ;

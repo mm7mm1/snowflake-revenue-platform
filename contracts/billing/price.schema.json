@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.srp.example.com/billing/price.schema.json",
+  "title": "price object (spec 2.1.1)",
+  "type": "object",
+  "required": ["price_id", "product_id", "plan_code", "plan_name", "plan_tier", "billing_interval",
+               "currency", "unit_amount", "active", "created_at"],
+  "properties": {
+    "price_id": {"type": "string", "pattern": "^price_[a-z_]+_(month|year)_(usd|eur|gbp)_v[0-9]+$"},
+    "product_id": {"$ref": "common.schema.json#/$defs/non_empty_string"},
+    "plan_code": {"$ref": "common.schema.json#/$defs/plan_code"},
+    "plan_name": {"$ref": "common.schema.json#/$defs/non_empty_string"},
+    "plan_tier": {"type": "integer", "minimum": 0, "maximum": 4},
+    "billing_interval": {"$ref": "common.schema.json#/$defs/billing_interval"},
+    "currency": {"$ref": "common.schema.json#/$defs/currency"},
+    "unit_amount": {"$ref": "common.schema.json#/$defs/minor_units", "minimum": 0},
+    "active": {"type": "boolean"},
+    "created_at": {"$ref": "common.schema.json#/$defs/timestamp"}
+  }
+}

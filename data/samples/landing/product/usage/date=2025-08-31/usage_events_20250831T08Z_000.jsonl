@@ -1,0 +1,2 @@
+{"event_id":"use_43950261d2f72e0e","event_name":"login","occurred_at":"2025-08-31T08:14:26Z","received_at":"2025-08-31T08:15:54Z","customer_id":"cus_000013","user_id":"usr_000013_17","properties":{"feature":"auth","duration_ms":11191,"client":{"platform":"web","app_version":"4.19.0"}}}
+{"event_id":"use_1b447ed12cf9553f","event_name":"login","occurred_at":"2025-08-31T08:30:38Z","received_at":"2025-08-31T08:31:46Z","customer_id":"cus_000024","user_id":"usr_000024_30","properties":{"feature":"auth","duration_ms":439,"client":{"platform":"web","app_version":"4.19.2"}}}

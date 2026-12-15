@@ -1,0 +1,2 @@
+account_id,account_name,billing_customer_id,segment,industry,country_code,region,owner_email,employee_band,is_deleted,modified_at,customer_tier
+ACC-000008,Opal Mobility 0008,cus_000008,SMB,Energy,IE,EMEA,account.owner03@example.com,11-50,false,2025-03-01T19:18:50Z,standard
